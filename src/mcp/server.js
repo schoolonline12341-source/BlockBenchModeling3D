@@ -290,6 +290,7 @@ const TOOLS = [
         include_exports: { type: 'boolean' },
         include_turnaround: { type: 'boolean' },
         show_locators: { type: 'boolean' },
+        locators_xray: { type: 'boolean' },
       },
     },
   },
@@ -313,6 +314,7 @@ const TOOLS = [
         mode: { type: 'string', enum: ['shaded', 'textured', 'normals', 'wireframe'] },
         wireframe: { type: 'boolean' },
         show_locators: { type: 'boolean' },
+        locators_xray: { type: 'boolean' },
         width: { type: 'number' },
         height: { type: 'number' },
         return_image: { type: 'boolean' },
@@ -338,6 +340,7 @@ const TOOLS = [
         cols: { type: 'number' },
         mode: { type: 'string', enum: ['shaded', 'textured', 'normals', 'wireframe'] },
         show_locators: { type: 'boolean' },
+        locators_xray: { type: 'boolean' },
         output_path: { type: 'string' },
         return_image: { type: 'boolean' },
       },
@@ -699,6 +702,7 @@ function callTool(name, args, workspaceRoot) {
         includeExports: args.include_exports !== false,
         includeTurnaround: args.include_turnaround !== false,
         showLocators: Boolean(args.show_locators),
+        locatorsXray: Boolean(args.locators_xray),
       });
       const written = [];
       for (const [rel, data] of Object.entries(artifacts)) {
@@ -730,6 +734,7 @@ function callTool(name, args, workspaceRoot) {
         mode: args.mode || (texture ? 'textured' : 'shaded'),
         wireframe: Boolean(args.wireframe),
         showLocators: Boolean(args.show_locators),
+        locatorsXray: Boolean(args.locators_xray),
         width: args.width ?? 512,
         height: args.height ?? 512,
         texture,
@@ -768,6 +773,7 @@ function callTool(name, args, workspaceRoot) {
         mode: args.mode || (texture ? 'textured' : 'shaded'),
         wireframe: Boolean(args.wireframe),
         showLocators: Boolean(args.show_locators),
+        locatorsXray: Boolean(args.locators_xray),
         texture,
       });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, sheet.png);
@@ -826,7 +832,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.2.0',
+              version: '1.3.0',
               engine: isRustAcceleratorAvailable() ? 'node+rust' : 'node',
             },
           },

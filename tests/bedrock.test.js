@@ -11,14 +11,14 @@ import { parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from '../src
 import { parseBedrockAnimations, compileBedrockAnimations, sampleAnimationPose } from '../src/core/codecs/animation.js';
 import { parseAnimationControllers, compileAnimationControllers } from '../src/core/codecs/animation-controller.js';
 import { parseVoxelShape, compileVoxelShape } from '../src/core/codecs/voxel-shape.js';
-import { parseBBModel, compileBBModel } from '../src/core/codecs/bbmodel.js';
+import { parseBBModel, compileBBModel, attachEmbeddedTexturePNG, extractEmbeddedTexturePNG } from '../src/core/codecs/bbmodel.js';
 import { exportOBJ, exportSTL, exportGLTF, generateMTL, triangulateProject } from '../src/core/codecs/exporters.js';
 import { evalMolang, validateMolang, invertMolang } from '../src/core/molang.js';
 import { computeBoxUVRects, packUVAtlas, generateTemplateTexture, findBoxUVOverlaps } from '../src/core/uv.js';
 import { decodePNG, encodePNG } from '../src/core/png.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../src/core/renderer.js';
 import { validateProject } from '../src/core/validator.js';
-import { createPresetProject, applyProjectOp, applyAnimationOp, diffProjects, ProjectHistory } from '../src/core/ops.js';
+import { createPresetProject, applyProjectOp, applyAnimationOp, buildBedrockPackArtifacts, parseAnyBedrockJSON, diffProjects, ProjectHistory } from '../src/core/ops.js';
 import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
 import { applyShapeBuilder } from '../src/core/shapes.js';
 import { getCapabilities } from '../src/core/capabilities.js';
@@ -832,4 +832,206 @@ test('Upstream Blockbench Bedrock Entity parity: loose locator bb_main wrapper a
   const outAnim = compileBedrockAnimations(anims);
   assert.deepEqual(outAnim.animations['animation.test.global'].bones.head.relative_to, { rotation: 'entity' });
   assert.deepEqual(outAnim.animations['animation.test.global'].bones.head.rotation, [0, 0, 0.01]);
+});
+
+test('v1.3: bbmodel v5 groups[] + legacy cubes/geometry_name compatibility', () => {
+  const bb5 = {
+    meta: { format_version: '5.0', model_format: 'bedrock', box_uv: true },
+    geometry_name: 'desktop_v5_mob',
+    resolution: { width: 64, height: 64 },
+    groups: [
+      { uuid: 'g-root', name: 'root', origin: [0, 0, 0], rotation: [0, 0, 0], bedrock_binding: 'q.item_slot_to_bone_name(c.item_slot)', inflate: 0.25 },
+    ],
+    cubes: [
+      { uuid: 'c-body', name: 'torso', from: [-4, 0, -2], to: [4, 8, 2], origin: [0, 0, 0], box_uv: true, uv_offset: [0, 0] },
+    ],
+    outliner: [{ uuid: 'g-root', children: ['c-body'] }],
+  };
+  const proj = parseBBModel(bb5);
+  assert.equal(proj.identifier, 'desktop_v5_mob');
+  assert.equal(proj.bones.length, 1);
+  assert.equal(proj.bones[0].name, 'root');
+  assert.equal(proj.bones[0].binding, 'q.item_slot_to_bone_name(c.item_slot)');
+  assert.equal(proj.bones[0].inflate, 0.25);
+  assert.equal(proj.cubes.length, 1);
+  assert.equal(proj.cubes[0].bone, 'root');
+});
+
+test('v1.3: single-object effects/string timeline normalization, add_effect_keyframe, step hold, controller fields, and standalone validation', () => {
+  const animJson = {
+    format_version: '1.8.0',
+    animations: {
+      'animation.fx.test': {
+        animation_length: 1.0,
+        bones: {
+          head: {
+            rotation: {
+              '0.0': [0, 0, 0],
+              '0.5': [45, 0, 0],
+            },
+          },
+        },
+        sound_effects: { '0.0': { effect: 'step' } },
+        particle_effects: { '0.25': { effect: 'spark', pre_effect_script: 'v.x = 1;' } },
+        timeline: { '0.5': 'v.flag = 1;' },
+      },
+    },
+  };
+  const animProj = parseAnyBedrockJSON(animJson);
+  // Standalone animation validation must NOT emit false missing-bone warnings
+  const validReport = validateProject(animProj);
+  assert.equal(validReport.summary.warnings, 0);
+  assert.equal(validReport.valid, true);
+
+  // Appending another sound/particle/timeline at the same timestamp must NOT crash
+  const r1 = applyAnimationOp(animProj.animations, { type: 'add_effect_keyframe', animation: 'animation.fx.test', effect_type: 'sound', time: 0, effect: 'chime' });
+  const r2 = applyAnimationOp(r1.animations, { type: 'add_effect_keyframe', animation: 'animation.fx.test', effect_type: 'particle', time: 0.25, effect: 'smoke', script: 'v.bad = (; ' });
+  const r3 = applyAnimationOp(r2.animations, { type: 'add_effect_keyframe', animation: 'animation.fx.test', effect_type: 'timeline', time: 0.5, script: 'v.flag = 2;' });
+  assert.equal(r3.animations[0].sound_effects['0.0'].length, 2);
+  assert.equal(r3.animations[0].particle_effects['0.25'].length, 2);
+  assert.equal(r3.animations[0].timeline['0.5'].length, 2);
+
+  // Broken Molang inside particle pre_effect_script must fail validation
+  const badAnimProj = parseAnyBedrockJSON(animJson);
+  badAnimProj.animations = r3.animations;
+  const badAnimReport = validateProject(badAnimProj);
+  assert.ok(badAnimReport.issues.some((i) => i.check === 'molang_syntax' && i.target.includes('particle_effects')));
+
+  // Step hold encoding emits { pre, post } on the next keyframe
+  const stepAnims = parseBedrockAnimations({ format_version: '1.8.0', animations: { 'animation.step': { animation_length: 1.0 } } });
+  const s1 = applyAnimationOp(stepAnims, { type: 'add_keyframe', animation: 'animation.step', bone: 'arm', channel: 'rotation', time: 0, value: [0, 0, 0], interpolation: 'step' });
+  const s2 = applyAnimationOp(s1.animations, { type: 'add_keyframe', animation: 'animation.step', bone: 'arm', channel: 'rotation', time: 1, value: [90, 0, 0], interpolation: 'linear' });
+  const compiledStep = compileBedrockAnimations(s2.animations);
+  assert.deepEqual(compiledStep.animations['animation.step'].bones.arm.rotation['1.0'], { pre: [0, 0, 0], post: [-90, 0, 0] });
+
+  // Animation controller preserves variables & blend_via_shortest_path and catches invalid transition target
+  const ctrl = parseAnimationControllers({
+    format_version: '1.10.0',
+    animation_controllers: {
+      'controller.animation.test': {
+        initial_state: 'missing_init',
+        states: {
+          idle: {
+            animations: [{ walk: 'v.bad = (' }],
+            on_entry: ['v.ready = 1;'],
+            transitions: [{ ghost_state: 'q.is_moving' }],
+            blend_transition: 0.2,
+            blend_via_shortest_path: true,
+            variables: { blend_x: { input: 'q.ground_speed' } },
+          },
+        },
+      },
+    },
+  });
+  const compiledCtrl = compileAnimationControllers(ctrl);
+  assert.equal(compiledCtrl.animation_controllers['controller.animation.test'].states.idle.blend_via_shortest_path, true);
+  assert.deepEqual(compiledCtrl.animation_controllers['controller.animation.test'].states.idle.variables, { blend_x: { input: 'q.ground_speed' } });
+  const ctrlProj = parseAnyBedrockJSON(compiledCtrl);
+  const ctrlReport = validateProject(ctrlProj);
+  assert.ok(ctrlReport.issues.some((i) => i.target.endsWith('.initial_state')));
+  assert.ok(ctrlReport.issues.some((i) => i.target.includes('ghost_state')));
+  assert.ok(ctrlReport.issues.some((i) => i.check === 'molang_syntax' && i.target.includes('.animations.walk')));
+});
+
+test('v1.3: packUVAtlas remaps embedded painted PNG pixels to new UV rects without losing colors', () => {
+  const proj = createPresetProject('empty', 'repack_paint');
+  applyProjectOp(proj, { type: 'add_cube', name: 'red_box', bone: 'root', from: [-4, 0, -4], to: [4, 8, 4], box_uv: true, uv_offset: [0, 0] });
+  applyProjectOp(proj, { type: 'add_cube', name: 'blue_box', bone: 'root', from: [-2, 8, -2], to: [2, 12, 2], box_uv: true, uv_offset: [0, 0] }); // intentionally overlapping at [0,0]
+  // Paint red on red_box only (after setting non-overlapping offsets manually first to test repack move)
+  proj.cubes[0].uv_offset = [0, 0];
+  proj.cubes[1].uv_offset = [32, 0];
+  const painted = runPaintPipeline(proj, [
+    { type: 'fill_cube', cube: 'red_box', color: '#ff0000', shade_faces: false },
+    { type: 'fill_cube', cube: 'blue_box', color: '#0000ff', shade_faces: false },
+  ]);
+  attachEmbeddedTexturePNG(proj, painted.png, 'repack_paint.png');
+
+  const oldRedRect = computeBoxUVRects(proj.cubes[0], false).north;
+  const oldBlueRect = computeBoxUVRects(proj.cubes[1], false).north;
+  const beforeTex = painted.texture;
+  const oldRedPx = [
+    beforeTex.rgba[(Math.floor(oldRedRect[1]) * beforeTex.width + Math.floor(oldRedRect[0])) * 4],
+    beforeTex.rgba[(Math.floor(oldRedRect[1]) * beforeTex.width + Math.floor(oldRedRect[0])) * 4 + 2],
+  ];
+  const oldBluePx = [
+    beforeTex.rgba[(Math.floor(oldBlueRect[1]) * beforeTex.width + Math.floor(oldBlueRect[0])) * 4],
+    beforeTex.rgba[(Math.floor(oldBlueRect[1]) * beforeTex.width + Math.floor(oldBlueRect[0])) * 4 + 2],
+  ];
+  const oldRedOff = [...proj.cubes[0].uv_offset];
+  const oldBlueOff = [...proj.cubes[1].uv_offset];
+  const atlas = packUVAtlas(proj, { padding: 1 });
+  assert.equal(atlas.texture_remapped, true);
+  assert.ok(atlas.remapped_pixels > 0);
+  // Ensure texture moved to non-overlapping layout and both cube colors still match bit-for-bit at new coords
+  assert.ok(
+    proj.cubes[0].uv_offset[0] !== oldRedOff[0] || proj.cubes[0].uv_offset[1] !== oldRedOff[1]
+    || proj.cubes[1].uv_offset[0] !== oldBlueOff[0] || proj.cubes[1].uv_offset[1] !== oldBlueOff[1],
+  );
+  const remappedTex = decodePNG(extractEmbeddedTexturePNG(proj));
+  const redRect = computeBoxUVRects(proj.cubes[0], false).north;
+  const blueRect = computeBoxUVRects(proj.cubes[1], false).north;
+  const rIdx = (Math.floor(redRect[1]) * remappedTex.width + Math.floor(redRect[0])) * 4;
+  const bIdx = (Math.floor(blueRect[1]) * remappedTex.width + Math.floor(blueRect[0])) * 4;
+  assert.equal(remappedTex.rgba[rIdx], oldRedPx[0]);
+  assert.equal(remappedTex.rgba[rIdx + 2], oldRedPx[1]);
+  assert.equal(remappedTex.rgba[bIdx], oldBluePx[0]);
+  assert.equal(remappedTex.rgba[bIdx + 2], oldBluePx[1]);
+  assert.ok(oldRedPx[0] >= 200 && oldRedPx[1] === 0);
+  assert.ok(oldBluePx[0] === 0 && oldBluePx[1] >= 200);
+});
+
+test('v1.3: depth-tested locator crosshairs are occluded by solid geometry unless locatorsXray is true', () => {
+  const proj = createPresetProject('empty', 'loc_occ');
+  applyProjectOp(proj, { type: 'add_cube', name: 'wall', bone: 'root', from: [-8, 0, -8], to: [8, 16, 8], box_uv: true });
+  // CAMERA_PRESETS.front (yaw=180) looks from -Z toward +Z, so +9 is behind the wall
+  applyProjectOp(proj, { type: 'add_locator', name: 'hidden_core', bone: 'root', position: [0, 8, 9] });
+  const withoutLoc = renderProjectPNG(proj, { width: 128, height: 128, view: 'front', showLocators: false });
+  const occluded = renderProjectPNG(proj, { width: 128, height: 128, view: 'front', showLocators: true, locatorsXray: false });
+  const xray = renderProjectPNG(proj, { width: 128, height: 128, view: 'front', showLocators: true, locatorsXray: true });
+
+  const diffPixels = (a, b) => {
+    let n = 0;
+    for (let i = 0; i < a.length; i += 4) {
+      if (a[i] !== b[i] || a[i + 1] !== b[i + 1] || a[i + 2] !== b[i + 2]) n++;
+    }
+    return n;
+  };
+  const occludedDiff = diffPixels(withoutLoc.rgba, occluded.rgba);
+  const xrayDiff = diffPixels(withoutLoc.rgba, xray.rgba);
+  assert.equal(occludedDiff, 0, 'locator behind solid wall should be occluded by default');
+  assert.ok(xrayDiff > 0, 'locatorsXray: true should draw marker through geometry');
+
+  // Verify buildBedrockPackArtifacts respects custom views option
+  const pack = buildBedrockPackArtifacts(proj, { views: ['front', 'back'], includeExports: false });
+  assert.ok(pack['previews/loc_occ_turnaround.png'] instanceof Buffer);
+  const sheetInfo = decodePNG(pack['previews/loc_occ_turnaround.png']);
+  assert.equal(sheetInfo.width, 512);
+  assert.equal(sheetInfo.height, 256);
+});
+
+test('v1.3: CORS preflight permits DELETE for workspace file cleanup', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'bb-cors-'));
+  const srv = createBedrockServer({ host: '127.0.0.1', port: 0, workspaceRoot: ws, allowedOrigins: ['https://studio.example'] });
+  try {
+    const { port } = await srv.listen();
+    const res = await new Promise((resOk, rej) => {
+      const req = http.request({
+        hostname: '127.0.0.1',
+        port,
+        path: '/api/files',
+        method: 'OPTIONS',
+        headers: {
+          Host: `127.0.0.1:${port}`,
+          Origin: 'https://studio.example',
+          'Access-Control-Request-Method': 'DELETE',
+        },
+      }, (r) => { r.resume(); r.on('end', () => resOk(r.headers)); });
+      req.on('error', rej);
+      req.end();
+    });
+    assert.ok(String(res['access-control-allow-methods'] || '').includes('DELETE'));
+  } finally {
+    await srv.close();
+    rmSync(ws, { recursive: true, force: true });
+  }
 });

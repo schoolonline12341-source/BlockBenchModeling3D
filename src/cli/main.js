@@ -147,7 +147,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.2.0',
+      version: '1.3.0',
       node: process.version,
       rust_accelerator_available: isRustAcceleratorAvailable(),
       rust_binary: getRustBinaryPath(),
@@ -386,6 +386,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       includeExports: !flags['no-exports'],
       includeTurnaround: !flags['no-turnaround'],
       showLocators: Boolean(flags['show-locators']),
+      locatorsXray: Boolean(flags['locators-xray']),
     });
     const written = [];
     for (const [rel, data] of Object.entries(artifacts)) {
@@ -489,6 +490,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       mode: flags.mode || (texture ? 'textured' : 'shaded'),
       wireframe: Boolean(flags.wireframe),
       showLocators: Boolean(flags['show-locators']),
+      locatorsXray: Boolean(flags['locators-xray']),
       grid: !flags['no-grid'],
       texture,
       pose,
@@ -548,6 +550,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       mode: flags.mode || (texture ? 'textured' : 'shaded'),
       wireframe: Boolean(flags.wireframe),
       showLocators: Boolean(flags['show-locators']),
+      locatorsXray: Boolean(flags['locators-xray']),
       grid: !flags['no-grid'],
       texture,
     });

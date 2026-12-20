@@ -10,7 +10,7 @@ A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https:/
 
 > **Honest environment notes:**
 > 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
-> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) so it builds offline, **but it was not compiled or tested in that sandbox**. The Node.js 22 engine, CLI, secured HTTP API, MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), UV-aware pixel-art painter, procedural 3D shape builders, contact-sheet software 3D renderer, full-fidelity `.bbmodel` persistence (named cubes, embedded PNG textures, animations, controllers, texture meshes, bounding boxes), and all **20 tests** ran and passed end-to-end.
+> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) so it builds offline, **but it was not compiled or tested in that sandbox**. The Node.js 22 engine (`v1.3.0`), CLI, secured HTTP API, MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), UV-aware pixel-art painter, procedural 3D shape builders, pixel-preserving UV atlas repacking, depth-tested locator crosshairs (`--locators-xray` opt-in), contact-sheet software 3D renderer, full-fidelity `.bbmodel` persistence (including Blockbench v5.0 `groups[]` import, named cubes, embedded PNG textures, animations, controllers, texture meshes, bounding boxes), and all **26 tests** ran and passed end-to-end.
 > 3. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Supported Bedrock Formats
@@ -19,12 +19,12 @@ A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https:/
 | --- | :---: | :---: | --- |
 | Bedrock Entity / Block (`1.12.0` – `1.21.110`) | ✓ | ✓ | Exact X-flip, rotation negation, `up`/`down` UV flip, bindings, locators, `_null_` objects, `texture_meshes`, `item_display_transforms`, multi-geo merge |
 | Legacy Bedrock (`1.8.0` / `1.10.0`) | ✓ | ✓ | `geometry.<name>` format |
-| Bedrock Animations (`1.8.0`) | ✓ | ✓ | Linear/step/catmullrom, `pre`/`post`, Molang X/Y inversion, pose sampling |
-| Animation Controllers (`1.10.0`) | ✓ | ✓ | States, transitions, `on_entry`/`on_exit`, sound/particle effects |
+| Bedrock Animations (`1.8.0`) | ✓ | ✓ | Linear/step holds/catmullrom/bezier, `pre`/`post`, Molang X/Y inversion, single-object & array sound/particle/timeline normalization, pose sampling |
+| Animation Controllers (`1.10.0`) | ✓ | ✓ | States, transitions, `on_entry`/`on_exit`, sound/particle effects, `blend_via_shortest_path`, `variables`, full state-graph & Molang validation |
 | `minecraft:voxel_shape` | ✓ | ✓ | Exact `[-8, 0, -8]` ↔ `[+8, 0, +8]` translation |
-| Blockbench `.bbmodel` | ✓ | ✓ | Strictly Bedrock formats only (rejects `java_block`, etc.) |
+| Blockbench `.bbmodel` | ✓ | ✓ | Strictly Bedrock formats only (rejects `java_block`, etc.); supports v4.x inline outliner and v5.0 `groups[]` tables plus legacy `cubes`/`geometry_name` |
 | Wavefront `.obj` (+ `.mtl`) / `.stl` (bin & ASCII) / glTF 2.0 | — | ✓ | Triangulated mesh export with normals & UVs; optional embedded nearest-neighbor PNG texture in glTF (`magFilter: 9728`) and `.mtl` sidecar for OBJ |
-| PNG 3D render, contact sheet & UV-aware painting | — | ✓ | Pure software Z-buffer rasterizer (`shaded`, `textured`, `normals`, `wireframe`, `--show-locators`, `render-sheet` turnaround/animation strips) + pixel-art/procedural texture painter (`draw_pattern`, materials, `auto_shade`, wildcard cube targeting) |
+| PNG 3D render, contact sheet & UV-aware painting | — | ✓ | Pure software Z-buffer rasterizer (`shaded`, `textured`, `normals`, `wireframe`, depth-tested `--show-locators` / opt-in `--locators-xray`, `render-sheet` turnaround/animation strips) + pixel-art/procedural texture painter (`draw_pattern`, materials, `auto_shade`, wildcard cube targeting) + pixel-preserving `pack_uv` |
 
 ## AI-First Creation Workflow (Phase 2)
 

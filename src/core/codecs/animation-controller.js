@@ -29,6 +29,8 @@ export function parseAnimationControllers(json) {
         sound_effects: Array.isArray(s.sound_effects) ? structuredClone(s.sound_effects) : [],
         particle_effects: Array.isArray(s.particle_effects) ? structuredClone(s.particle_effects) : [],
         blend_transition: typeof s.blend_transition === 'number' ? s.blend_transition : null,
+        blend_via_shortest_path: typeof s.blend_via_shortest_path === 'boolean' ? s.blend_via_shortest_path : null,
+        variables: s.variables && typeof s.variables === 'object' ? structuredClone(s.variables) : null,
       });
     }
     controllers.push({
@@ -53,6 +55,8 @@ export function compileAnimationControllers(controllers) {
       if (s.sound_effects?.length) obj.sound_effects = structuredClone(s.sound_effects);
       if (s.particle_effects?.length) obj.particle_effects = structuredClone(s.particle_effects);
       if (typeof s.blend_transition === 'number') obj.blend_transition = s.blend_transition;
+      if (typeof s.blend_via_shortest_path === 'boolean') obj.blend_via_shortest_path = s.blend_via_shortest_path;
+      if (s.variables && typeof s.variables === 'object' && Object.keys(s.variables).length > 0) obj.variables = structuredClone(s.variables);
       states[s.name] = obj;
     }
     map[c.name] = {

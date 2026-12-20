@@ -104,13 +104,25 @@ export function parseBedrockAnimations(json) {
     }
 
     if (a.sound_effects && typeof a.sound_effects === 'object') {
-      anim.sound_effects = structuredClone(a.sound_effects);
+      const normalized = {};
+      for (const [tk, entry] of Object.entries(a.sound_effects)) {
+        normalized[tk] = Array.isArray(entry) ? structuredClone(entry) : [structuredClone(entry)];
+      }
+      anim.sound_effects = normalized;
     }
     if (a.particle_effects && typeof a.particle_effects === 'object') {
-      anim.particle_effects = structuredClone(a.particle_effects);
+      const normalized = {};
+      for (const [tk, entry] of Object.entries(a.particle_effects)) {
+        normalized[tk] = Array.isArray(entry) ? structuredClone(entry) : [structuredClone(entry)];
+      }
+      anim.particle_effects = normalized;
     }
     if (a.timeline && typeof a.timeline === 'object') {
-      anim.timeline = structuredClone(a.timeline);
+      const normalized = {};
+      for (const [tk, entry] of Object.entries(a.timeline)) {
+        normalized[tk] = Array.isArray(entry) ? structuredClone(entry) : [String(entry)];
+      }
+      anim.timeline = normalized;
     }
     animations.push(anim);
   }
@@ -152,7 +164,7 @@ export function compileBedrockAnimations(animations) {
         const kfs = b.channels?.[ch];
         if (!Array.isArray(kfs) || kfs.length === 0) continue;
         const sorted = [...kfs].sort((x, y) => x.time - y.time);
-        if (sorted.length === 1 && sorted[0].interpolation !== 'catmullrom' && JSON.stringify(sorted[0].pre) === JSON.stringify(sorted[0].post)) {
+        if (sorted.length === 1 && sorted[0].interpolation !== 'catmullrom' && sorted[0].interpolation !== 'bezier' && JSON.stringify(sorted[0].pre) === JSON.stringify(sorted[0].post)) {
           let vec = invertChannelVec(sorted[0].post, ch);
           if (b.rotation_global && ch === 'rotation' && Array.isArray(vec) && vec[0] === 0 && vec[1] === 0 && vec[2] === 0) {
             vec = [0, 0, 0.01];
@@ -163,13 +175,25 @@ export function compileBedrockAnimations(animations) {
           boneTag[ch] = vec;
         } else {
           const map = {};
-          for (const kf of sorted) {
+          for (let ki = 0; ki < sorted.length; ki++) {
+            const kf = sorted[ki];
+            const prevKf = ki > 0 ? sorted[ki - 1] : null;
             const tc = formatTimecode(kf.time);
-            const pre = invertChannelVec(kf.pre, ch);
+            let pre = invertChannelVec(kf.pre, ch);
             const post = invertChannelVec(kf.post, ch);
-            const same = JSON.stringify(pre) === JSON.stringify(post);
-            if (kf.interpolation === 'catmullrom') {
-              map[tc] = same ? { post, lerp_mode: 'catmullrom' } : { pre, post, lerp_mode: 'catmullrom' };
+            let same = JSON.stringify(pre) === JSON.stringify(post);
+            // Encode Bedrock step holds explicitly via { pre: prevPost, post: nextPost }
+            if (prevKf && prevKf.interpolation === 'step' && same) {
+              const holdVal = invertChannelVec(prevKf.post, ch);
+              if (JSON.stringify(holdVal) !== JSON.stringify(post)) {
+                pre = holdVal;
+                same = false;
+              }
+            }
+            if (kf.interpolation === 'catmullrom' || kf.interpolation === 'bezier') {
+              map[tc] = same
+                ? { post, lerp_mode: kf.interpolation }
+                : { pre, post, lerp_mode: kf.interpolation };
             } else if (!same) {
               map[tc] = { pre, post };
             } else {

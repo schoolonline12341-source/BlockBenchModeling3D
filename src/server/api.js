@@ -84,7 +84,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.2.0',
+      version: '1.3.0',
       engine: isRustAcceleratorAvailable() ? 'node+rust' : 'node',
       auth_required: authEnabled,
     });
@@ -94,7 +94,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.2.0',
+      version: '1.3.0',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png'],
       rust_accelerator: isRustAcceleratorAvailable(),
@@ -222,6 +222,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       includeExports: body?.include_exports !== false,
       includeTurnaround: body?.include_turnaround !== false,
       showLocators: Boolean(body?.show_locators),
+      locatorsXray: Boolean(body?.locators_xray),
     });
     const written = [];
     for (const [rel, data] of Object.entries(artifacts)) {
@@ -335,10 +336,12 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   // Inspect cube UV coordinates and optional texture coverage
   if (method === 'POST' && pathname === '/api/texture-info') {
     const project = coerceProject(body?.model);
-    const tex = loadOptionalTexture(body, workspaceRoot)?.decoded || null;
+    const embeddedPng = extractEmbeddedTexturePNG(project);
+    const tex = loadOptionalTexture(body, workspaceRoot)?.decoded || (embeddedPng ? decodePNG(embeddedPng) : null);
     sendJSON(200, {
       texture_size: [project.texture_width, project.texture_height],
       box_uv: project.box_uv,
+      has_embedded_texture: Boolean(embeddedPng),
       uv_map: describeCubeUVMap(project),
       texture_inspect: tex ? inspectTexture(tex, project) : null,
     });
@@ -370,6 +373,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       mode: body?.mode || (tex ? 'textured' : 'shaded'),
       wireframe: Boolean(body?.wireframe),
       showLocators: Boolean(body?.show_locators),
+      locatorsXray: Boolean(body?.locators_xray),
       grid: body?.grid !== false,
       texture: tex,
       pose,
@@ -418,6 +422,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       mode: body?.mode || (tex ? 'textured' : 'shaded'),
       wireframe: Boolean(body?.wireframe),
       showLocators: Boolean(body?.show_locators),
+      locatorsXray: Boolean(body?.locators_xray),
       grid: body?.grid !== false,
       texture: tex,
     });

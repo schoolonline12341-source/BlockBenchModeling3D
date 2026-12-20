@@ -39,11 +39,13 @@ export function parseAnyBedrockJSON(json, opts = {}) {
   if (isBBModel(json)) return parseBBModel(json);
   if (isBedrockAnimation(json)) {
     const p = createProject({ identifier: opts.identifier || 'animations' });
+    p.meta.standalone = 'animations';
     p.animations = parseBedrockAnimations(json);
     return p;
   }
   if (isBedrockAnimationController(json)) {
     const p = createProject({ identifier: opts.identifier || 'animation_controllers' });
+    p.meta.standalone = 'animation_controllers';
     p.animation_controllers = parseAnimationControllers(json);
     return p;
   }
@@ -642,15 +644,15 @@ export function applyProjectOp(project, op) {
       const tk = Number.isInteger(time) ? `${time}.0` : String(time);
       if (op.effect_type === 'sound') {
         if (!anim.sound_effects || Array.isArray(anim.sound_effects)) anim.sound_effects = {};
-        if (!anim.sound_effects[tk]) anim.sound_effects[tk] = [];
+        if (!Array.isArray(anim.sound_effects[tk])) anim.sound_effects[tk] = anim.sound_effects[tk] ? [anim.sound_effects[tk]] : [];
         anim.sound_effects[tk].push({ effect: op.effect, ...(op.locator ? { locator: op.locator } : {}) });
       } else if (op.effect_type === 'particle') {
         if (!anim.particle_effects || Array.isArray(anim.particle_effects)) anim.particle_effects = {};
-        if (!anim.particle_effects[tk]) anim.particle_effects[tk] = [];
+        if (!Array.isArray(anim.particle_effects[tk])) anim.particle_effects[tk] = anim.particle_effects[tk] ? [anim.particle_effects[tk]] : [];
         anim.particle_effects[tk].push({ effect: op.effect, ...(op.locator ? { locator: op.locator } : {}), ...(op.script ? { pre_effect_script: op.script } : {}) });
       } else {
         if (!anim.timeline) anim.timeline = {};
-        if (!anim.timeline[tk]) anim.timeline[tk] = [];
+        if (!Array.isArray(anim.timeline[tk])) anim.timeline[tk] = anim.timeline[tk] ? [String(anim.timeline[tk])] : [];
         anim.timeline[tk].push(op.script || op.effect);
       }
       if (time > anim.length) anim.length = time;
@@ -680,6 +682,8 @@ export function applyProjectOp(project, op) {
         sound_effects: Array.isArray(op.sound_effects) ? structuredClone(op.sound_effects) : [],
         particle_effects: Array.isArray(op.particle_effects) ? structuredClone(op.particle_effects) : [],
         blend_transition: typeof op.blend_transition === 'number' ? op.blend_transition : null,
+        blend_via_shortest_path: typeof op.blend_via_shortest_path === 'boolean' ? op.blend_via_shortest_path : null,
+        variables: op.variables && typeof op.variables === 'object' ? structuredClone(op.variables) : null,
       };
       const idx = ctrl.states.findIndex((s) => s.name === op.state);
       if (idx >= 0) ctrl.states[idx] = entry;
@@ -761,13 +765,15 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
     artifacts[`exports/${id}.stl`] = exportSTL(project);
   }
   if (opts.includeTurnaround !== false) {
+    const viewList = Array.isArray(opts.views) && opts.views.length > 0 ? opts.views : ['iso', 'front', 'right', 'back'];
     const sheet = renderContactSheetPNG(project, {
       cellWidth: Number(opts.cellSize ?? 256),
       cellHeight: Number(opts.cellSize ?? 256),
-      views: opts.views || ['iso', 'front', 'right', 'back'],
+      frames: viewList.map((v) => ({ view: v })),
       mode: texPng ? 'textured' : 'shaded',
       texture: texPng ? decodePNG(texPng) : null,
       showLocators: Boolean(opts.showLocators),
+      locatorsXray: Boolean(opts.locatorsXray),
     });
     artifacts[`previews/${id}_turnaround.png`] = sheet.png;
   }

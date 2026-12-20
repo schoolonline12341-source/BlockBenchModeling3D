@@ -251,13 +251,14 @@ export function renderProjectPNG(project, opts = {}) {
     const boneMats = computeBoneWorldMatrices(project, opts.pose || null);
     const arm = 1.6;
     const locCol = [255, 230, 50, 255];
+    const locBias = opts.locatorsXray ? Infinity : 0.35;
     for (const loc of project.locators) {
       const bm = loc.bone ? boneMats.get(loc.bone.toLowerCase()) : null;
       const wp = bm ? m4TransformPoint(bm, loc.position) : loc.position;
       for (const delta of [[arm, 0, 0], [0, arm, 0], [0, 0, arm]]) {
         const pa = projectPoint([wp[0] - delta[0], wp[1] - delta[1], wp[2] - delta[2]]);
         const pb = projectPoint([wp[0] + delta[0], wp[1] + delta[1], wp[2] + delta[2]]);
-        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], locCol, Infinity);
+        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], locCol, locBias);
       }
     }
   }

@@ -36,7 +36,13 @@ export function attachEmbeddedTexturePNG(project, pngBuffer, name = null) {
 }
 
 export function isBBModel(json) {
-  return Boolean(json && typeof json === 'object' && json.meta && typeof json.meta === 'object' && Array.isArray(json.elements));
+  return Boolean(
+    json &&
+    typeof json === 'object' &&
+    json.meta &&
+    typeof json.meta === 'object' &&
+    (Array.isArray(json.elements) || Array.isArray(json.cubes)),
+  );
 }
 
 export function parseBBModel(json) {
@@ -48,10 +54,13 @@ export function parseBBModel(json) {
     throw new Error(`Unsupported .bbmodel format '${fmt}'. This tool supports Bedrock formats only (bedrock, bedrock_block, bedrock_old).`);
   }
 
+  const rawElements = Array.isArray(json.elements) ? json.elements : (Array.isArray(json.cubes) ? json.cubes : []);
+  const identifier = json.model_identifier || json.geometry_name || json.name || 'unknown';
+
   const project = createProject({
     format: fmt || 'bedrock',
-    identifier: json.model_identifier || json.name || 'unknown',
-    name: json.name || json.model_identifier || 'untitled',
+    identifier,
+    name: json.name || identifier || 'untitled',
     texture_width: json.resolution?.width || 16,
     texture_height: json.resolution?.height || 16,
     box_uv: Boolean(json.meta.box_uv),
@@ -76,14 +85,21 @@ export function parseBBModel(json) {
   }
   if (json.bedrock_animations && typeof json.bedrock_animations === 'object') {
     project.animations = parseBedrockAnimations(json.bedrock_animations);
+  } else if (json.animations && typeof json.animations === 'object' && !Array.isArray(json.animations) && json.animations.animations) {
+    project.animations = parseBedrockAnimations(json.animations);
   }
   if (json.bedrock_animation_controllers && typeof json.bedrock_animation_controllers === 'object') {
     project.animation_controllers = parseAnimationControllers(json.bedrock_animation_controllers);
   }
 
-  const elemByUuid = new Map();
-  for (const el of json.elements) {
-    elemByUuid.set(el.uuid, el);
+  // Blockbench v5.0+ stores bone definitions in top-level `groups[]` and puts `{ uuid, children }` stubs in `outliner`.
+  const groupsByUuid = new Map();
+  if (Array.isArray(json.groups)) {
+    for (const g of json.groups) {
+      if (g && typeof g === 'object' && g.uuid) {
+        groupsByUuid.set(g.uuid, g);
+      }
+    }
   }
 
   const assignedBone = new Map();
@@ -93,18 +109,20 @@ export function parseBBModel(json) {
       if (typeof node === 'string') {
         assignedBone.set(node, parentName);
       } else if (node && typeof node === 'object') {
+        const meta = (node.uuid && groupsByUuid.get(node.uuid)) || {};
+        const merged = { ...meta, ...node };
         const bone = createBone({
-          uuid: node.uuid || randomUUID(),
-          name: node.name || 'bone',
+          uuid: merged.uuid || randomUUID(),
+          name: merged.name || 'bone',
           parent: parentName,
-          origin: Array.isArray(node.origin) ? node.origin : [0, 0, 0],
-          rotation: Array.isArray(node.rotation) ? node.rotation : [0, 0, 0],
-          binding: node.bedrock_binding || null,
-          material: node.bedrock_material || null,
-          inflate: Number(node.inflate) || 0,
-          mirror_uv: Boolean(node.mirror_uv),
-          reset: Boolean(node.reset),
-          export: node.export !== false,
+          origin: Array.isArray(merged.origin) ? merged.origin : [0, 0, 0],
+          rotation: Array.isArray(merged.rotation) ? merged.rotation : [0, 0, 0],
+          binding: merged.bedrock_binding || null,
+          material: merged.bedrock_material || null,
+          inflate: Number(merged.inflate) || 0,
+          mirror_uv: Boolean(merged.mirror_uv),
+          reset: Boolean(merged.reset),
+          export: merged.export !== false,
         });
         project.bones.push(bone);
         walkOutliner(node.children || [], bone.name);
@@ -113,7 +131,7 @@ export function parseBBModel(json) {
   }
   walkOutliner(json.outliner || [], null);
 
-  for (const el of json.elements) {
+  for (const el of rawElements) {
     const boneName = assignedBone.get(el.uuid) || null;
     if (el.type === 'locator') {
       project.locators.push(createLocator({

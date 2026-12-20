@@ -2,8 +2,8 @@
  * Bedrock Box UV layout, per-face UV conversion, shelf atlas packer, and PNG template sheet generator.
  */
 
-import { getCubeSize } from './model.js';
-import { encodePNG } from './png.js';
+import { FACE_NAMES, getCubeSize } from './model.js';
+import { decodePNG, encodePNG } from './png.js';
 
 export const FACE_COLORS = {
   north: [70, 145, 255, 255],
@@ -71,15 +71,96 @@ function nextPow2(n) {
   return p;
 }
 
+function rectForCubeFace(cube, faceName) {
+  if (cube.box_uv) {
+    const rects = computeBoxUVRects(cube, false);
+    return rects[faceName] || null;
+  }
+  const f = cube.faces?.[faceName];
+  if (!f || f.enabled === false) return null;
+  return [f.uv[0], f.uv[1], f.uv[0] + f.uv_size[0], f.uv[1] + f.uv_size[1]];
+}
+
+function copyFaceRect(srcRgba, srcW, srcH, srcRect, dstRgba, dstW, dstH, dstRect, scaleX, scaleY) {
+  const [su0, sv0, su1, sv1] = srcRect.map((v, i) => v * (i % 2 === 0 ? scaleX : scaleY));
+  const [du0, dv0, du1, dv1] = dstRect.map((v, i) => v * (i % 2 === 0 ? scaleX : scaleY));
+  const sw = Math.round(Math.abs(su1 - su0));
+  const sh = Math.round(Math.abs(sv1 - sv0));
+  const dw = Math.round(Math.abs(du1 - du0));
+  const dh = Math.round(Math.abs(dv1 - dv0));
+  if (sw <= 0 || sh <= 0 || dw <= 0 || dh <= 0) return 0;
+
+  const sMinX = Math.round(Math.min(su0, su1));
+  const sMinY = Math.round(Math.min(sv0, sv1));
+  const dMinX = Math.round(Math.min(du0, du1));
+  const dMinY = Math.round(Math.min(dv0, dv1));
+  const sFlipX = su1 < su0;
+  const sFlipY = sv1 < sv0;
+  const dFlipX = du1 < du0;
+  const dFlipY = dv1 < dv0;
+
+  let copied = 0;
+  for (let ly = 0; ly < dh; ly++) {
+    const syLocal = Math.min(sh - 1, Math.floor((ly * sh) / dh));
+    const sy = sFlipY ? (sMinY + sh - 1 - syLocal) : (sMinY + syLocal);
+    const dy = dFlipY ? (dMinY + dh - 1 - ly) : (dMinY + ly);
+    if (sy < 0 || sy >= srcH || dy < 0 || dy >= dstH) continue;
+    for (let lx = 0; lx < dw; lx++) {
+      const sxLocal = Math.min(sw - 1, Math.floor((lx * sw) / dw));
+      const sx = sFlipX ? (sMinX + sw - 1 - sxLocal) : (sMinX + sxLocal);
+      const dx = dFlipX ? (dMinX + dw - 1 - lx) : (dMinX + lx);
+      if (sx < 0 || sx >= srcW || dx < 0 || dx >= dstW) continue;
+      const so = (sy * srcW + sx) * 4;
+      const dof = (dy * dstW + dx) * 4;
+      dstRgba[dof] = srcRgba[so];
+      dstRgba[dof + 1] = srcRgba[so + 1];
+      dstRgba[dof + 2] = srcRgba[so + 2];
+      dstRgba[dof + 3] = srcRgba[so + 3];
+      copied++;
+    }
+  }
+  return copied;
+}
+
 /**
  * Deterministic shelf-packing atlas generator for Box UV cubes (and per-face cubes when requested).
- * Automatically resizes texture_width / texture_height to power-of-two dimensions.
+ * Automatically resizes texture_width / texture_height to power-of-two dimensions, and when an
+ * embedded PNG texture (or opts.texture) exists, remaps painted pixels onto the new UV layout.
  */
 export function packUVAtlas(project, opts = {}) {
   const padding = Math.max(0, Math.min(8, Number(opts.padding ?? 0)));
   const powerOfTwo = opts.powerOfTwo !== false;
   const maxWidth = Math.max(16, Number(opts.maxWidth ?? 2048));
   const mode = opts.mode || (project.box_uv ? 'box_uv' : 'per_face');
+  const shouldRemap = opts.remapTexture !== false;
+
+  // Snapshot previous UV rects for pixel-preserving repack
+  const oldTexW = Math.max(1, project.texture_width || 16);
+  const oldTexH = Math.max(1, project.texture_height || 16);
+  let srcTex = null;
+  let embeddedTexEntry = null;
+  if (shouldRemap) {
+    if (opts.texture && opts.texture.rgba && opts.texture.width && opts.texture.height) {
+      srcTex = opts.texture;
+    } else {
+      embeddedTexEntry = (project.textures || []).find((t) => typeof t?.source === 'string' && t.source.startsWith('data:image/png;base64,'));
+      if (embeddedTexEntry) {
+        srcTex = decodePNG(Buffer.from(embeddedTexEntry.source.slice('data:image/png;base64,'.length), 'base64'));
+      }
+    }
+  }
+  const oldRectsByUuid = new Map();
+  if (srcTex) {
+    for (const cube of project.cubes) {
+      if (cube.export === false) continue;
+      const faces = {};
+      for (const fn of FACE_NAMES) {
+        const r = rectForCubeFace(cube, fn);
+        if (r) faces[fn] = r;
+      }
+      oldRectsByUuid.set(cube.uuid, faces);
+    }
+  }
 
   const items = [];
   if (mode === 'box_uv') {
@@ -175,6 +256,35 @@ export function packUVAtlas(project, opts = {}) {
   project.texture_height = finalH;
   project.box_uv = mode === 'box_uv';
 
+  // Remap existing painted texture pixels onto the new UV coordinates
+  let remappedPixels = 0;
+  let remappedTexture = null;
+  if (srcTex) {
+    const scaleX = Math.max(1, srcTex.width / oldTexW);
+    const scaleY = Math.max(1, srcTex.height / oldTexH);
+    const dstW = Math.max(1, Math.round(finalW * scaleX));
+    const dstH = Math.max(1, Math.round(finalH * scaleY));
+    const dstRgba = new Uint8Array(dstW * dstH * 4);
+    for (const cube of project.cubes) {
+      if (cube.export === false) continue;
+      const oldFaces = oldRectsByUuid.get(cube.uuid);
+      if (!oldFaces) continue;
+      for (const fn of FACE_NAMES) {
+        const sRect = oldFaces[fn];
+        const dRect = rectForCubeFace(cube, fn);
+        if (!sRect || !dRect) continue;
+        remappedPixels += copyFaceRect(srcTex.rgba, srcTex.width, srcTex.height, sRect, dstRgba, dstW, dstH, dRect, scaleX, scaleY);
+      }
+    }
+    remappedTexture = { width: dstW, height: dstH, rgba: dstRgba };
+    if (embeddedTexEntry) {
+      const png = encodePNG(dstW, dstH, dstRgba);
+      embeddedTexEntry.width = dstW;
+      embeddedTexEntry.height = dstH;
+      embeddedTexEntry.source = `data:image/png;base64,${png.toString('base64')}`;
+    }
+  }
+
   return {
     mode,
     texture_width: finalW,
@@ -182,6 +292,9 @@ export function packUVAtlas(project, opts = {}) {
     used_width: packed.usedW,
     used_height: packed.usedH,
     packed_items: mappings.length,
+    texture_remapped: Boolean(remappedTexture),
+    remapped_pixels: remappedPixels,
+    ...(opts.texture && remappedTexture ? { texture: remappedTexture } : {}),
     mappings,
   };
 }

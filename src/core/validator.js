@@ -316,6 +316,7 @@ export function validateProject(project, opts = {}) {
   }
 
   // Animations: Molang syntax & catmullrom endpoints
+  const isStandaloneAnim = project.meta?.standalone === 'animations';
   for (const anim of project.animations || []) {
     for (const field of ['anim_time_update', 'blend_weight', 'start_delay', 'loop_delay']) {
       if (typeof anim[field] === 'string' && anim[field].trim()) {
@@ -331,7 +332,7 @@ export function validateProject(project, opts = {}) {
       }
     }
     for (const [bName, b] of Object.entries(anim.bones || {})) {
-      if (!boneMap.has(bName.toLowerCase())) {
+      if (!isStandaloneAnim && !boneMap.has(bName.toLowerCase())) {
         issues.push({
           check: 'animation_bone',
           severity: 'warning',
@@ -367,14 +368,112 @@ export function validateProject(project, opts = {}) {
         }
       }
     }
+    for (const [tk, list] of Object.entries(anim.sound_effects || {})) {
+      for (const s of Array.isArray(list) ? list : [list]) {
+        if (!s || typeof s.effect !== 'string' || !s.effect.trim()) {
+          issues.push({
+            check: 'sound_effects',
+            severity: 'error',
+            target: `${anim.name}.sound_effects@${tk}`,
+            message: `Sound effect entry at '${tk}' must define a non-empty string 'effect'.`,
+          });
+        }
+      }
+    }
+    for (const [tk, list] of Object.entries(anim.particle_effects || {})) {
+      for (const p of Array.isArray(list) ? list : [list]) {
+        if (!p || typeof p.effect !== 'string' || !p.effect.trim()) {
+          issues.push({
+            check: 'particle_effects',
+            severity: 'error',
+            target: `${anim.name}.particle_effects@${tk}`,
+            message: `Particle effect entry at '${tk}' must define a non-empty string 'effect'.`,
+          });
+        } else if (typeof p.pre_effect_script === 'string' && p.pre_effect_script.trim()) {
+          const res = validateMolang(p.pre_effect_script);
+          if (!res.ok) {
+            issues.push({
+              check: 'molang_syntax',
+              severity: 'error',
+              target: `${anim.name}.particle_effects@${tk}`,
+              message: `Invalid Molang in particle pre_effect_script: ${res.error}`,
+            });
+          }
+        }
+      }
+    }
+    for (const [tk, list] of Object.entries(anim.timeline || {})) {
+      for (const script of Array.isArray(list) ? list : [list]) {
+        if (typeof script === 'string' && script.trim()) {
+          const res = validateMolang(script);
+          if (!res.ok) {
+            issues.push({
+              check: 'molang_syntax',
+              severity: 'error',
+              target: `${anim.name}.timeline@${tk}`,
+              message: `Invalid Molang in timeline script: ${res.error}`,
+            });
+          }
+        }
+      }
+    }
   }
 
-  // Animation controllers: Molang transitions
+  // Animation controllers: state graph & Molang validation
   for (const ctrl of project.animation_controllers || []) {
+    const stateNames = new Set((ctrl.states || []).map((s) => s.name));
+    if (ctrl.initial_state && stateNames.size > 0 && !stateNames.has(ctrl.initial_state)) {
+      issues.push({
+        check: 'controller_state',
+        severity: 'error',
+        target: `${ctrl.name}.initial_state`,
+        message: `Controller '${ctrl.name}' initial_state '${ctrl.initial_state}' does not match any defined state.`,
+      });
+    }
     for (const s of ctrl.states || []) {
+      for (const animRef of s.animations || []) {
+        if (animRef && typeof animRef === 'object') {
+          for (const [animName, cond] of Object.entries(animRef)) {
+            if (typeof cond === 'string' && cond.trim()) {
+              const res = validateMolang(cond);
+              if (!res.ok) {
+                issues.push({
+                  check: 'molang_syntax',
+                  severity: 'error',
+                  target: `${ctrl.name}.${s.name}.animations.${animName}`,
+                  message: `Invalid animation blend condition Molang '${cond}': ${res.error}`,
+                });
+              }
+            }
+          }
+        }
+      }
+      for (const hook of ['on_entry', 'on_exit']) {
+        for (const expr of s[hook] || []) {
+          if (typeof expr === 'string' && expr.trim()) {
+            const res = validateMolang(expr);
+            if (!res.ok) {
+              issues.push({
+                check: 'molang_syntax',
+                severity: 'error',
+                target: `${ctrl.name}.${s.name}.${hook}`,
+                message: `Invalid ${hook} Molang '${expr}': ${res.error}`,
+              });
+            }
+          }
+        }
+      }
       for (const tr of s.transitions || []) {
         if (tr && typeof tr === 'object') {
           for (const [targetState, cond] of Object.entries(tr)) {
+            if (!stateNames.has(targetState)) {
+              issues.push({
+                check: 'controller_state',
+                severity: 'error',
+                target: `${ctrl.name}.${s.name}->${targetState}`,
+                message: `Transition target state '${targetState}' does not exist in controller '${ctrl.name}'.`,
+              });
+            }
             if (typeof cond === 'string') {
               const res = validateMolang(cond);
               if (!res.ok) {
