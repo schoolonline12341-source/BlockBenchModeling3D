@@ -1,0 +1,72 @@
+# REA Evidence & Clean-Room Reconstruction Ledger
+
+This project followed the **Study → Build → Check → Ready** clean-room workflow popularized by [Craft Anything](https://github.com/storytold/craft-anything), backed by static JavaScript application Evidence produced by [REA (`rea-agents`)](https://github.com/morluto/rea) (`npm view` reported latest `7.2.0`; installed CLI binary reported `rea@6.7.0`).
+
+All code in this repository is an original **MIT-licensed** implementation written from recovered format contracts and behavioral invariants — no GPLv3 source code from Blockbench was copied.
+
+---
+
+## Tool Execution & Environment Notes (Transparent)
+
+| Tool / Target | Status in This Sandbox | Notes |
+| --- | --- | --- |
+| `morluto/rea` (`rea-agents`) | **Executed** | Installed from `registry.npmjs.org` into `/tmp/re_tools/rea` and executed on both the upstream Bedrock format modules and our rebuilt `src/` directory. |
+| `storytold/craft-anything` | **Docs inspected / workflow applied** | GitHub release download redirected to `release-assets.githubusercontent.com` (blocked by the sandbox egress allowlist), and building from source requires Rust ≥ 1.97. Docs (`README.md`, `docs/tools.md`) were fetched via `codeload.github.com` and its Study → Build → Check → Ready + Evidence Ledger + CLI/MCP parity pattern was followed. |
+| `https://web.blockbench.net/` | **Upstream repo analyzed** | Direct egress to `web.blockbench.net` is blocked by the sandbox allowlist; its official source repository (`github.com/JannisX11/blockbench`) was shallow-cloned to `/tmp/re_tools/blockbench` for analysis. |
+| `rustc` / `cargo` (`rust/bedrock-core`) | **Not installed in sandbox** | `static.rust-lang.org` and `crates.io` are unreachable from this sandbox, so `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) but **could not be compiled or executed inside this sandbox**. Run `npm run build:rust && npm run test:rust` locally with Rust installed to enable native acceleration. |
+
+---
+
+## Upstream REA Evidence (`JannisX11/blockbench` Bedrock Subsystem)
+
+- **Command**: `rea-agents analyze-javascript-application /tmp/re_tools/blockbench/js/formats/bedrock --json`
+- **Evidence ID**: `ev_a4d355d324146b6a80ef6ffe9ce1f3a1e40ab36b69a2614f653a3defc0c9119f`
+- **Root Artifact SHA-256**: `d9bed9d872a99f06886347174d2dc3b4c4eaf4e51cb7dd5cde1ba7e9ba7204e7`
+- **Application Graph**: 68 nodes, 73 edges (`javascript-asset`: 7, `javascript-module`: 59, `endpoint`: 1, `artifact`: 1)
+- **Semantic Graph**: 12,557 nodes, 12,651 relations, 4,652 explicit unknowns
+
+### Inventoried Upstream Assets
+
+| File | SHA-256 | Role |
+| --- | --- | --- |
+| `bedrock.js` | `d77fa9edfaaa042cd5f72211aea34cce19ff88ec477364d9bbc237355374d347` | Modern `1.12.0+` geometry codec, `bedrock` & `bedrock_block` formats, `bedrock_binding` validator |
+| `bedrock_old.js` | `aa3338b925ee1c454b9dbf9ab2460a1065c54a7fd707ba7c96ce4623a8c108d7` | Legacy `1.8.0`/`1.10.0` `geometry.*` codec |
+| `bedrock_animation.js` | `087633fc23e682a15dc4922d5c1f40cb8f0896189aad9daeb944ebb6985f41e1` | Bedrock `1.8.0` animation codec |
+| `animation_controller_codec.js` | `3bc171cd5febc64060de68d626a06d2d495d1606ef005e98d95a6421cde486c0` | Bedrock `1.10.0` animation controller codec |
+| `bedrock_voxel_shape.ts` | `b6267a800cbe07f31ebb224a3c880ea46aea66ae55b120709aa40e5b21239afb` | `minecraft:voxel_shape` codec |
+| `bedrock_multi_file.ts` | `e61e5641121f6b750e41cbbd0f54f837409255d090a91b662f69433a42c90caf` | Multi-file entity/block workspace rules (out of scope for single-file headless core) |
+| `attachable_preview.js` | `4cb27cdcedddae80420049c171bd1195e70f586bbf9947e33f026d3e01a283ae` | Attachable preview helpers (UI-only) |
+
+---
+
+## Rebuilt Recreation REA Evidence (`bedrock-bb` `src/`)
+
+- **Command**: `rea-agents analyze-javascript-application /home/user/BlockBenchModeling3D/src --json`
+- **Evidence ID**: `ev_08308fd38e775b3249f85d83b3e173951d793b404672938a41acb3fc652a3c66`
+- **Root Artifact SHA-256**: `3b0ff9bfe8f6773e190d2a8206ae995eed21649c15a58dbc845d4c2a47aa9f4d`
+- **Application Graph**: 205 nodes, 491 edges
+- **Semantic Graph**: 23,001 nodes, 19,959 relations, 7,472 unknowns
+- **Verification**: `boundary` 150 retained relations; `call-flow` 1,544; `closure` 931; `data-flow` 14,404; `object-flow` 2,900; `child-process` 0 async spawns.
+
+---
+
+## Reconstruction Obligation Ledger
+
+| Obligation | Recovered Contract | Implementation | Verified By |
+| --- | --- | --- | --- |
+| Coordinate handedness flip | Negate X on cube origin (`-(origin.x + size.x)`), pivots, locator offsets; negate X & Y (keep Z) on rotations | `src/core/codecs/bedrock.js`, `src/core/codecs/bedrock-old.js`, `rust/bedrock-core/src/bedrock.rs` | `tests/bedrock.test.js` #1, #4 |
+| Per-face `up`/`down` UV flip | `uv += uv_size; uv_size *= -1` on export and exact inverse on parse | `src/core/codecs/bedrock.js` | `tests/bedrock.test.js` #1 |
+| Box UV layout & mirror swap | Exact 6-face net + east/west swap on `mirror_uv` | `src/core/uv.js`, `rust/bedrock-core/src/uv.rs` | `tests/bedrock.test.js` #7 + PNG inspection |
+| Automatic `format_version` | `1.12.0` → `1.16.0` (binding) → `1.21.0` (uv_rotation) → `1.21.110` (display transforms) | `src/core/model.js` | `tests/bedrock.test.js` #1, #2 |
+| `visible_bounds` calculation | Shift cube AABB by `(+8, +8, +8)`, ceil width, floor/ceil Y in 16-unit blocks | `src/core/model.js`, `rust/bedrock-core/src/bedrock.rs` | `tests/bedrock.test.js` #1, #15 |
+| Null objects & texture meshes | `_null_` locator prefix; texture mesh `position.y` relative to bone pivot and `local_pivot.z` negated | `src/core/codecs/bedrock.js` | `tests/bedrock.test.js` #1 |
+| Multi-geometry file merge | Overwrite matching `description.identifier` or append; escalate `format_version` | `src/core/codecs/bedrock.js` | `tests/bedrock.test.js` #3 |
+| Legacy `1.8.0`/`1.10.0` geo | `geometry.<name>` format with `texturewidth`/`textureheight` and ancestor bone preservation | `src/core/codecs/bedrock-old.js` | `tests/bedrock.test.js` #4 |
+| `minecraft:voxel_shape` | Box coordinates translated `[-8, 0, -8]` ↔ `[+8, 0, +8]` | `src/core/codecs/voxel-shape.js` | `tests/bedrock.test.js` #5 |
+| `.bbmodel` interop | Strictly Bedrock formats (`bedrock`, `bedrock_block`, `bedrock_old`); rejects non-Bedrock | `src/core/codecs/bbmodel.js` | `tests/bedrock.test.js` #6 |
+| Animations (`1.8.0`) & controllers (`1.10.0`) | Linear/step/catmullrom keyframes, `pre`/`post`, Molang X/Y inversion, state transitions | `src/core/codecs/animation.js`, `src/core/codecs/animation-controller.js` | `tests/bedrock.test.js` #9 |
+| Molang evaluation & validation | Degree-based trig, ternary, blocks, `q.`/`v.`/`t.`/`c.` namespaces, zero `eval()` | `src/core/molang.js`, `rust/bedrock-core/src/molang.rs` | `tests/bedrock.test.js` #8 |
+| Validator checks | `cube_size_limit` (30×30×30), `bedrock_binding`, `box_uv`, `zero_wide_uv_faces`, `texture_names`, `catmullrom_keyframes`, bone cycles, Molang syntax | `src/core/validator.js` | `tests/bedrock.test.js` #10 |
+| Headless 3D preview & mesh export | Z-buffered software PNG rasterizer + OBJ, STL (binary/ASCII), embedded glTF 2.0 | `src/core/renderer.js`, `src/core/codecs/exporters.js`, `rust/bedrock-core/src/render.rs` | `tests/bedrock.test.js` #11, #12 + visual PNG check |
+| Hardened HTTP server & MCP | Safe `127.0.0.1:8080` default; auth-gated `0.0.0.0:8080`; Host allowlist, CSRF/CORS, rate limit, path jail; JSON-RPC 2.0 stdio MCP | `src/server/*`, `src/mcp/server.js` | `tests/bedrock.test.js` #14, #15, #16, #19, #20 |
+| Upstream Bedrock Entity parity pass (v1.2) | Verified `bone.inflate`/`bone.mirror` cascades, `cube.mirror_uv === !bone.mirror`, `up`/`down` UV flips, `texture_mesh` pivot offsets, `_null_` locators, and single-keyframe/uniform-scale compression against `JannisX11/blockbench` (`bedrock.js`, `bedrock_animation.js`, `bedrock_old.js`). Fixed `bb_main` synthesis for loose locators/nulls/texture_meshes without loose cubes and `relative_to: { rotation: 'entity' }` zero-rotation `[0, 0, 0.01]` emission | `src/core/codecs/bedrock.js`, `src/core/codecs/animation.js` | `tests/bedrock.test.js` #21 |

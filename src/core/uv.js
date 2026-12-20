@@ -1,0 +1,296 @@
+/**
+ * Bedrock Box UV layout, per-face UV conversion, shelf atlas packer, and PNG template sheet generator.
+ */
+
+import { getCubeSize } from './model.js';
+import { encodePNG } from './png.js';
+
+export const FACE_COLORS = {
+  north: [70, 145, 255, 255],
+  east: [255, 95, 95, 255],
+  south: [90, 210, 130, 255],
+  west: [255, 195, 70, 255],
+  up: [175, 115, 255, 255],
+  down: [110, 215, 230, 255],
+};
+
+/**
+ * Compute Box UV pixel rectangles for all 6 faces of a cube, matching Blockbench's exact layout.
+ * Returns { north, east, south, west, up, down }, each with [u1, v1, u2, v2].
+ */
+export function computeBoxUVRects(cube, allowFloat = false) {
+  const [w, h, d] = getCubeSize(cube, !allowFloat).map((v) => Math.max(0, v));
+  const [ox, oy] = cube.uv_offset || [0, 0];
+
+  const list = [
+    { face: 'east', from: [0, d], size: [d, h] },
+    { face: 'west', from: [d + w, d], size: [d, h] },
+    { face: 'up', from: [d + w, d], size: [-w, -d] },
+    { face: 'down', from: [d + w * 2, 0], size: [-w, d] },
+    { face: 'south', from: [d * 2 + w, d], size: [w, h] },
+    { face: 'north', from: [d, d], size: [w, h] },
+  ];
+
+  if (cube.mirror_uv) {
+    for (const f of list) {
+      f.from[0] += f.size[0];
+      f.size[0] *= -1;
+    }
+    // Swap east and west rectangles when mirrored
+    const tmpFrom = list[0].from;
+    const tmpSize = list[0].size;
+    list[0].from = list[1].from;
+    list[0].size = list[1].size;
+    list[1].from = tmpFrom;
+    list[1].size = tmpSize;
+  }
+
+  const out = {};
+  for (const f of list) {
+    out[f.face] = [
+      ox + f.from[0],
+      oy + f.from[1],
+      ox + f.from[0] + f.size[0],
+      oy + f.from[1] + f.size[1],
+    ];
+  }
+  return out;
+}
+
+/**
+ * Compute Box UV island footprint [width, height].
+ */
+export function getBoxUVFootprint(cube, allowFloat = false) {
+  const [w, h, d] = getCubeSize(cube, !allowFloat).map((v) => Math.max(0, Math.ceil(v)));
+  return [2 * (d + w), d + h];
+}
+
+function nextPow2(n) {
+  let p = 16;
+  while (p < n) p *= 2;
+  return p;
+}
+
+/**
+ * Deterministic shelf-packing atlas generator for Box UV cubes (and per-face cubes when requested).
+ * Automatically resizes texture_width / texture_height to power-of-two dimensions.
+ */
+export function packUVAtlas(project, opts = {}) {
+  const padding = Math.max(0, Math.min(8, Number(opts.padding ?? 0)));
+  const powerOfTwo = opts.powerOfTwo !== false;
+  const maxWidth = Math.max(16, Number(opts.maxWidth ?? 2048));
+  const mode = opts.mode || (project.box_uv ? 'box_uv' : 'per_face');
+
+  const items = [];
+  if (mode === 'box_uv') {
+    for (const cube of project.cubes) {
+      if (cube.export === false) continue;
+      const [iw, ih] = getBoxUVFootprint(cube, false);
+      if (iw === 0 && ih === 0) continue;
+      items.push({ kind: 'cube', cube, w: iw + padding, h: ih + padding, rawW: iw, rawH: ih });
+    }
+  } else {
+    for (const cube of project.cubes) {
+      if (cube.export === false) continue;
+      const [sx, sy, sz] = getCubeSize(cube, false).map((v) => Math.max(0, Math.ceil(v)));
+      const faceDims = {
+        north: [sx, sy],
+        south: [sx, sy],
+        east: [sz, sy],
+        west: [sz, sy],
+        up: [sx, sz],
+        down: [sx, sz],
+      };
+      for (const [faceName, [fw, fh]] of Object.entries(faceDims)) {
+        const f = cube.faces?.[faceName];
+        if (!f || f.enabled === false || fw <= 0 || fh <= 0) continue;
+        items.push({ kind: 'face', cube, faceName, w: fw + padding, h: fh + padding, rawW: fw, rawH: fh });
+      }
+    }
+  }
+
+  // Sort tallest first, then widest, then deterministic name order
+  items.sort((a, b) => (b.h - a.h) || (b.w - a.w) || a.cube.name.localeCompare(b.cube.name));
+
+  let totalArea = 0;
+  let widest = 16;
+  for (const it of items) {
+    totalArea += it.w * it.h;
+    if (it.w > widest) widest = it.w;
+  }
+
+  let atlasW = Math.min(maxWidth, Math.max(widest, Math.ceil(Math.sqrt(totalArea * 1.25))));
+  if (powerOfTwo) atlasW = Math.min(maxWidth, nextPow2(atlasW));
+
+  function tryPack(width) {
+    let x = 0;
+    let y = 0;
+    let shelfH = 0;
+    let usedW = 0;
+    const placements = [];
+    for (const it of items) {
+      if (it.w > width) return null;
+      if (x + it.w > width) {
+        x = 0;
+        y += shelfH;
+        shelfH = 0;
+      }
+      placements.push({ it, x, y });
+      x += it.w;
+      if (x > usedW) usedW = x;
+      if (it.h > shelfH) shelfH = it.h;
+    }
+    return { placements, usedW, usedH: y + shelfH };
+  }
+
+  let packed = tryPack(atlasW);
+  while (!packed && atlasW < maxWidth) {
+    atlasW = powerOfTwo ? Math.min(maxWidth, atlasW * 2) : Math.min(maxWidth, atlasW + 64);
+    packed = tryPack(atlasW);
+  }
+  if (!packed) {
+    throw new Error(`UV atlas exceeds maxWidth=${maxWidth}`);
+  }
+
+  // Apply coordinates
+  const finalW = powerOfTwo ? nextPow2(Math.max(16, packed.usedW)) : Math.max(16, packed.usedW);
+  const finalH = powerOfTwo ? nextPow2(Math.max(16, packed.usedH)) : Math.max(16, packed.usedH);
+
+  const mappings = [];
+  for (const { it, x, y } of packed.placements) {
+    if (it.kind === 'cube') {
+      it.cube.box_uv = true;
+      it.cube.uv_offset = [x, y];
+      mappings.push({ cube: it.cube.name, uuid: it.cube.uuid, uv_offset: [x, y], size: [it.rawW, it.rawH] });
+    } else {
+      it.cube.box_uv = false;
+      const face = it.cube.faces[it.faceName];
+      face.uv = [x, y];
+      face.uv_size = [it.rawW, it.rawH];
+      mappings.push({ cube: it.cube.name, uuid: it.cube.uuid, face: it.faceName, uv: [x, y], uv_size: [it.rawW, it.rawH] });
+    }
+  }
+
+  project.texture_width = finalW;
+  project.texture_height = finalH;
+  project.box_uv = mode === 'box_uv';
+
+  return {
+    mode,
+    texture_width: finalW,
+    texture_height: finalH,
+    used_width: packed.usedW,
+    used_height: packed.usedH,
+    packed_items: mappings.length,
+    mappings,
+  };
+}
+
+function drawRect(rgba, texW, texH, x0, y0, x1, y1, color) {
+  const minX = Math.max(0, Math.floor(Math.min(x0, x1)));
+  const maxX = Math.min(texW, Math.floor(Math.max(x0, x1)));
+  const minY = Math.max(0, Math.floor(Math.min(y0, y1)));
+  const maxY = Math.min(texH, Math.floor(Math.max(y0, y1)));
+
+  for (let y = minY; y < maxY; y++) {
+    for (let x = minX; x < maxX; x++) {
+      const idx = (y * texW + x) * 4;
+      const isBorder = x === minX || x === maxX - 1 || y === minY || y === maxY - 1;
+      const shade = isBorder ? 0.65 : (((x + y) & 1) === 0 ? 1.0 : 0.88);
+      rgba[idx] = Math.min(255, Math.round(color[0] * shade));
+      rgba[idx + 1] = Math.min(255, Math.round(color[1] * shade));
+      rgba[idx + 2] = Math.min(255, Math.round(color[2] * shade));
+      rgba[idx + 3] = color[3];
+    }
+  }
+}
+
+/**
+ * Generate a color-coded UV template PNG texture sheet for the current project.
+ */
+export function generateTemplateTexture(project, opts = {}) {
+  const scale = Math.max(1, Math.min(8, Math.floor(Number(opts.scale ?? 1))));
+  const texW = Math.max(1, Math.round(project.texture_width) * scale);
+  const texH = Math.max(1, Math.round(project.texture_height) * scale);
+  const rgba = new Uint8Array(texW * texH * 4);
+
+  // Transparent background with faint checker if requested
+  if (opts.background) {
+    for (let y = 0; y < texH; y++) {
+      for (let x = 0; x < texW; x++) {
+        const idx = (y * texW + x) * 4;
+        const c = ((Math.floor(x / scale) + Math.floor(y / scale)) & 1) === 0 ? 34 : 44;
+        rgba[idx] = c;
+        rgba[idx + 1] = c + 2;
+        rgba[idx + 2] = c + 6;
+        rgba[idx + 3] = 255;
+      }
+    }
+  }
+
+  for (const cube of project.cubes) {
+    if (cube.export === false) continue;
+    if (cube.box_uv) {
+      const rects = computeBoxUVRects(cube, false);
+      for (const [faceName, r] of Object.entries(rects)) {
+        drawRect(rgba, texW, texH, r[0] * scale, r[1] * scale, r[2] * scale, r[3] * scale, FACE_COLORS[faceName]);
+      }
+    } else {
+      for (const [faceName, f] of Object.entries(cube.faces || {})) {
+        if (!f || f.enabled === false) continue;
+        drawRect(
+          rgba,
+          texW,
+          texH,
+          f.uv[0] * scale,
+          f.uv[1] * scale,
+          (f.uv[0] + f.uv_size[0]) * scale,
+          (f.uv[1] + f.uv_size[1]) * scale,
+          FACE_COLORS[faceName] || [200, 200, 200, 255],
+        );
+      }
+    }
+  }
+
+  return { width: texW, height: texH, rgba, png: encodePNG(texW, texH, rgba) };
+}
+
+/**
+ * Find overlapping UV pixel coordinates across exported Box UV cubes.
+ */
+export function findBoxUVOverlaps(project) {
+  const occupied = new Map();
+  const overlaps = [];
+  let outOfBounds = 0;
+  const maxW = project.texture_width || 16;
+  const maxH = project.texture_height || 16;
+
+  for (const cube of project.cubes) {
+    if (cube.export === false || !cube.box_uv) continue;
+    const rects = computeBoxUVRects(cube, false);
+    for (const [faceName, [u1, v1, u2, v2]] of Object.entries(rects)) {
+      const minX = Math.floor(Math.min(u1, u2));
+      const maxX = Math.ceil(Math.max(u1, u2));
+      const minY = Math.floor(Math.min(v1, v2));
+      const maxY = Math.ceil(Math.max(v1, v2));
+      for (let y = minY; y < maxY; y++) {
+        for (let x = minX; x < maxX; x++) {
+          if (x < 0 || y < 0 || x >= maxW || y >= maxH) {
+            outOfBounds++;
+            continue;
+          }
+          const key = `${x},${y}`;
+          const prev = occupied.get(key);
+          if (prev && prev.uuid !== cube.uuid) {
+            if (overlaps.length < 32) {
+              overlaps.push({ x, y, a: `${prev.name}.${prev.face}`, b: `${cube.name}.${faceName}` });
+            }
+          } else {
+            occupied.set(key, { uuid: cube.uuid, name: cube.name, face: faceName });
+          }
+        }
+      }
+    }
+  }
+  return { overlaps, out_of_bounds_pixels: outOfBounds };
+}

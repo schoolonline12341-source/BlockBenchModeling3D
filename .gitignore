@@ -1,0 +1,7 @@
+node_modules/
+rust/bedrock-core/target/
+*.log
+.DS_Store
+out/
+tmp/
+.bedrock-token

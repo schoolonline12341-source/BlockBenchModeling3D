@@ -1,0 +1,654 @@
+/**
+ * Headless CLI for bedrock-bb (clean-room Blockbench Bedrock Model Engine).
+ */
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { basename, dirname, resolve } from 'node:path';
+import { calculateVisibleBox, createProject, getProjectSummary } from '../core/model.js';
+import { getCapabilities } from '../core/capabilities.js';
+import { compileBedrockGeometry, isModernBedrockGeo, listGeometries } from '../core/codecs/bedrock.js';
+import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
+import { compileBedrockAnimations, parseBedrockAnimations, sampleAnimationPose } from '../core/codecs/animation.js';
+import { compileAnimationControllers } from '../core/codecs/animation-controller.js';
+import { compileVoxelShape } from '../core/codecs/voxel-shape.js';
+import { compileBBModel } from '../core/codecs/bbmodel.js';
+import { exportGLTF, exportOBJ, exportSTL, generateMTL } from '../core/codecs/exporters.js';
+import { evalMolang, validateMolang } from '../core/molang.js';
+import {
+  applyAnimationOp,
+  applyProjectOp,
+  attachEmbeddedTexturePNG,
+  buildBedrockPackArtifacts,
+  createPresetProject,
+  diffProjects,
+  extractEmbeddedTexturePNG,
+  parseAnyBedrockJSON,
+  serializeProjectForPath,
+} from '../core/ops.js';
+import { describeCubeUVMap, inspectTexture, loadTextureFromFile, runPaintPipeline } from '../core/painter.js';
+import { decodePNG } from '../core/png.js';
+import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
+import { getRustBinaryPath, isRustAcceleratorAvailable } from '../core/rust-bridge.js';
+import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
+import { validateProject } from '../core/validator.js';
+import { startMcpStdioServer } from '../mcp/server.js';
+import { createBedrockServer } from '../server/http-server.js';
+
+const NEG_NUM_RE = /^-\d+(?:\.\d+)?$/;
+
+function parseArgs(argv) {
+  const positionals = [];
+  const flags = {};
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    if (a.startsWith('--')) {
+      const eq = a.indexOf('=');
+      if (eq !== -1) {
+        flags[a.slice(2, eq)] = a.slice(eq + 1);
+      } else {
+        const key = a.slice(2);
+        const next = argv[i + 1];
+        if (next !== undefined && (!next.startsWith('-') || NEG_NUM_RE.test(next))) {
+          if (flags[key] === undefined) flags[key] = next;
+          else if (Array.isArray(flags[key])) flags[key].push(next);
+          else flags[key] = [flags[key], next];
+          i++;
+        } else {
+          flags[key] = true;
+        }
+      }
+    } else if (a === '-o' || a === '-i') {
+      flags[a === '-o' ? 'out' : 'in'] = argv[++i];
+    } else {
+      positionals.push(a);
+    }
+  }
+  return { positionals, flags };
+}
+
+function readJsonFile(path) {
+  return JSON.parse(readFileSync(resolve(path), 'utf8'));
+}
+
+function writeFileEnsureDir(path, content) {
+  const abs = resolve(path);
+  mkdirSync(dirname(abs), { recursive: true });
+  writeFileSync(abs, content);
+  return abs;
+}
+
+function collectOps(flags) {
+  const ops = [];
+  if (flags['ops-file']) {
+    const fileOps = readJsonFile(flags['ops-file']);
+    if (Array.isArray(fileOps)) ops.push(...fileOps);
+    else if (Array.isArray(fileOps.ops)) ops.push(...fileOps.ops);
+    else ops.push(fileOps);
+  }
+  if (flags.op) {
+    const list = Array.isArray(flags.op) ? flags.op : [flags.op];
+    for (const item of list) ops.push(JSON.parse(item));
+  }
+  return ops;
+}
+
+function compileProjectByTarget(project, target, opts = {}) {
+  if (target === 'bedrock') return compileBedrockGeometry(project);
+  if (target === 'bedrock_old') return compileLegacyBedrockGeometry(project);
+  if (target === 'voxel_shape') return compileVoxelShape(project);
+  if (target === 'bbmodel') return compileBBModel(project);
+  if (target === 'animation') return compileBedrockAnimations(project.animations);
+  if (target === 'animation_controller') return compileAnimationControllers(project.animation_controllers);
+  return compileBedrockGeometry(project);
+}
+
+function printHelp() {
+  process.stdout.write(`bedrock-bb — Headless Bedrock Model Engine (Clean-room Blockbench recreation)
+
+Usage:
+  bedrock-bb capabilities
+  bedrock-bb preset <empty|humanoid|block|crate|sword> [--identifier NAME] [-o out.geo.json]
+  bedrock-bb create [--preset empty|humanoid|block|crate|sword] [--identifier NAME] [--format bedrock|bedrock_block] [--texture-size WxH] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [--paint-file paint.json --paint-out tex.png] [-o out.geo.json]
+  bedrock-bb info <file.json>
+  bedrock-bb validate <file.json> [--strict] [--json]
+  bedrock-bb edit <file.json> [--ops-file ops.json] [--op '<json>'] [--pack-uv] [-o out.geo.json]
+  bedrock-bb paint <file.json|.bbmodel> [--base tex.png] [--ops-file paint.json] [--op '<json>'] [--embed-into model.bbmodel] -o out.png
+  bedrock-bb texture-info <file.json|.bbmodel> [--texture tex.png]
+  bedrock-bb pack-uv <file.json|.bbmodel> [--mode box_uv|per_face] [--padding N] [-o out.geo.json|out.bbmodel]
+  bedrock-bb texture-template <file.json|.bbmodel> -o sheet.png [--scale N]
+  bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
+  bedrock-bb animate <anim.json|model.bbmodel> [--name NAME] [--time SEC] [--env '{}']
+  bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--texture tex.png] [--pack-uv] [--ascii] [-o out]
+  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--no-exports] [--no-turnaround] [--show-locators]
+  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe] [--size WxH] [--wireframe] [--show-locators] [--no-grid] [--anim anim.json --anim-name NAME --time SEC]
+  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe] [--wireframe] [--show-locators] [--no-grid]
+  bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
+  bedrock-bb diff <a.json> <b.json>
+  bedrock-bb serve [--host 127.0.0.1|0.0.0.0] [--port 8080] [--auth-token TOKEN | --token-file FILE | --generate-token | --unsafe-no-auth] [--allowed-hosts a,b] [--allowed-origins a,b] [--workspace DIR] [--api-only] [--rate-limit N]
+  bedrock-bb mcp [--workspace DIR]
+  bedrock-bb engine
+`);
+}
+
+export async function runCLI(argv = process.argv.slice(2)) {
+  const { positionals, flags } = parseArgs(argv);
+  const cmd = positionals[0];
+
+  if (!cmd || cmd === 'help' || flags.help) {
+    printHelp();
+    return 0;
+  }
+
+  if (cmd === 'capabilities') {
+    process.stdout.write(JSON.stringify(getCapabilities(), null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'engine') {
+    process.stdout.write(JSON.stringify({
+      name: 'bedrock-bb',
+      version: '1.2.0',
+      node: process.version,
+      rust_accelerator_available: isRustAcceleratorAvailable(),
+      rust_binary: getRustBinaryPath(),
+    }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'preset') {
+    const preset = positionals[1] || 'humanoid';
+    const project = createPresetProject(preset, flags.identifier || null);
+    const geo = compileBedrockGeometry(project);
+    const json = JSON.stringify(geo, null, 2) + '\n';
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, json);
+      process.stdout.write(JSON.stringify({ saved: flags.out, summary: getProjectSummary(project) }, null, 2) + '\n');
+    } else {
+      process.stdout.write(json);
+    }
+    return 0;
+  }
+
+  if (cmd === 'create') {
+    let project;
+    if (flags.preset) {
+      project = createPresetProject(String(flags.preset), flags.identifier || null);
+    } else {
+      let tw = 64, th = 64;
+      if (typeof flags['texture-size'] === 'string' && flags['texture-size'].includes('x')) {
+        const [w, h] = flags['texture-size'].split('x').map(Number);
+        if (w > 0 && h > 0) { tw = w; th = h; }
+      }
+      project = createProject({
+        format: flags.format || 'bedrock',
+        identifier: flags.identifier || 'custom_model',
+        texture_width: tw,
+        texture_height: th,
+        box_uv: flags['per-face'] ? false : (flags.format !== 'bedrock_block'),
+      });
+    }
+    if (flags.format) project.format = flags.format;
+    if (flags.identifier) project.identifier = String(flags.identifier).replace(/^geometry\./, '');
+    const ops = collectOps(flags);
+    const results = ops.map((op) => applyProjectOp(project, op));
+    let atlas = null;
+    if (flags['pack-uv']) atlas = packUVAtlas(project);
+    let paintSummary = null;
+    if (flags['paint-file']) {
+      const pOps = readJsonFile(flags['paint-file']);
+      const painted = runPaintPipeline(project, Array.isArray(pOps) ? pOps : (pOps.ops || [pOps]));
+      attachEmbeddedTexturePNG(project, painted.png, `${project.identifier}.png`);
+      if (flags['paint-out']) {
+        writeFileEnsureDir(flags['paint-out'], painted.png);
+      }
+      paintSummary = { saved: flags['paint-out'] || 'embedded', ...inspectTexture(painted.texture, project) };
+    }
+    const compiled = serializeProjectForPath(project, flags.out || '');
+    const report = validateProject(project);
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({
+        saved: flags.out,
+        format_saved: String(flags.out).toLowerCase().endsWith('.bbmodel') ? 'bbmodel' : 'bedrock',
+        ops_applied: results.length,
+        atlas,
+        paint: paintSummary,
+        summary: getProjectSummary(project),
+        validation: report.summary,
+      }, null, 2) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify(compiled, null, 2) + '\n');
+    }
+    return 0;
+  }
+
+  if (cmd === 'info') {
+    const file = positionals[1];
+    if (!file) throw new Error('Missing input file');
+    const raw = readJsonFile(file);
+    const project = parseAnyBedrockJSON(raw);
+    const out = {
+      file,
+      summary: getProjectSummary(project),
+      geometries: isModernBedrockGeo(raw) ? listGeometries(raw) : [],
+      visible_box: calculateVisibleBox(project, true),
+      bones: project.bones.map((b) => ({ name: b.name, parent: b.parent, pivot: b.origin, binding: b.binding })),
+      cube_names: project.cubes.map((c) => c.name),
+      locator_names: project.locators.map((l) => l.name),
+    };
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'validate') {
+    const file = positionals[1];
+    if (!file) throw new Error('Missing input file');
+    const raw = readJsonFile(file);
+    const project = parseAnyBedrockJSON(raw);
+    const report = validateProject(project);
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    if (flags.strict) {
+      return (report.summary.errors > 0 || report.summary.warnings > 0) ? 1 : 0;
+    }
+    return report.valid ? 0 : 1;
+  }
+
+  if (cmd === 'edit') {
+    const file = positionals[1];
+    if (!file) throw new Error('Missing input file');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const ops = collectOps(flags);
+    const results = ops.map((item) => applyProjectOp(project, item));
+    if (flags['pack-uv']) packUVAtlas(project);
+    const compiled = serializeProjectForPath(project, flags.out || '');
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ saved: flags.out, results, summary: getProjectSummary(project) }, null, 2) + '\n');
+    } else {
+      process.stdout.write(JSON.stringify(compiled, null, 2) + '\n');
+    }
+    return 0;
+  }
+
+  if (cmd === 'paint') {
+    const file = positionals[1];
+    if (!file || (!flags.out && !flags['embed-into'])) throw new Error('Usage: bedrock-bb paint <file.json|.bbmodel> [--ops-file paint.json] [--op \'<json>\'] [--embed-into model.bbmodel] -o out.png');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const embeddedPng = extractEmbeddedTexturePNG(project);
+    const baseTex = flags.base ? loadTextureFromFile(resolve(flags.base)) : (embeddedPng ? decodePNG(embeddedPng) : null);
+    const ops = collectOps(flags);
+    const painted = runPaintPipeline(project, ops, baseTex);
+    if (flags.out) writeFileEnsureDir(flags.out, painted.png);
+    if (flags['embed-into']) {
+      attachEmbeddedTexturePNG(project, painted.png, flags.out ? basename(flags.out) : `${project.identifier}.png`);
+      writeFileEnsureDir(flags['embed-into'], JSON.stringify(serializeProjectForPath(project, flags['embed-into']), null, 2) + '\n');
+    }
+    process.stdout.write(JSON.stringify({
+      saved: flags.out || null,
+      embedded_into: flags['embed-into'] || null,
+      ops_applied: painted.results.length,
+      bytes: painted.png.length,
+      inspect: inspectTexture(painted.texture, project),
+    }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'texture-info') {
+    const file = positionals[1];
+    if (!file) throw new Error('Usage: bedrock-bb texture-info <file.json|.bbmodel> [--texture tex.png]');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const out = {
+      texture_size: [project.texture_width, project.texture_height],
+      box_uv: project.box_uv,
+      has_embedded_texture: Boolean(extractEmbeddedTexturePNG(project)),
+      uv_map: describeCubeUVMap(project),
+    };
+    const embeddedPng = extractEmbeddedTexturePNG(project);
+    if (flags.texture) {
+      const tex = loadTextureFromFile(resolve(flags.texture));
+      out.texture_inspect = inspectTexture(tex, project);
+    } else if (embeddedPng) {
+      out.texture_inspect = inspectTexture(decodePNG(embeddedPng), project);
+    }
+    process.stdout.write(JSON.stringify(out, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'pack-uv') {
+    const file = positionals[1];
+    if (!file) throw new Error('Missing input file');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const atlas = packUVAtlas(project, {
+      mode: flags.mode,
+      padding: flags.padding !== undefined ? Number(flags.padding) : 0,
+    });
+    const compiled = serializeProjectForPath(project, flags.out || '');
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
+    }
+    process.stdout.write(JSON.stringify({ atlas, saved: flags.out || null }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'animate-edit') {
+    const inPath = flags.in ? resolve(flags.in) : null;
+    const isOutBbmodel = typeof flags.out === 'string' && flags.out.toLowerCase().endsWith('.bbmodel');
+    let targetProj = null;
+    let anims = [];
+    if (inPath && existsSync(inPath)) {
+      const raw = readJsonFile(inPath);
+      if (inPath.toLowerCase().endsWith('.bbmodel')) {
+        targetProj = parseAnyBedrockJSON(raw);
+        anims = targetProj.animations || [];
+      } else {
+        anims = parseBedrockAnimations(raw);
+      }
+    }
+    const ops = collectOps(flags);
+    const results = [];
+    for (const op of ops) {
+      const res = applyAnimationOp(anims, op);
+      anims = res.animations;
+      results.push(res.result);
+    }
+    if (isOutBbmodel || (targetProj && !flags.out)) {
+      const proj = targetProj || createProject({ identifier: 'animations' });
+      proj.animations = anims;
+      const json = JSON.stringify(serializeProjectForPath(proj, flags.out || 'out.bbmodel'), null, 2) + '\n';
+      if (flags.out) {
+        writeFileEnsureDir(flags.out, json);
+        process.stdout.write(JSON.stringify({ saved: flags.out, embedded_in_bbmodel: true, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
+      } else {
+        process.stdout.write(json);
+      }
+    } else {
+      const compiled = compileBedrockAnimations(anims);
+      const json = JSON.stringify(compiled, null, 2) + '\n';
+      if (flags.out) {
+        writeFileEnsureDir(flags.out, json);
+        process.stdout.write(JSON.stringify({ saved: flags.out, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
+      } else {
+        process.stdout.write(json);
+      }
+    }
+    return 0;
+  }
+
+  if (cmd === 'export-pack') {
+    const file = positionals[1];
+    const outDir = flags['out-dir'] || flags.out;
+    if (!file || !outDir) throw new Error('Usage: bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir>');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const texPng = flags.texture ? readFileSync(resolve(flags.texture)) : null;
+    const artifacts = buildBedrockPackArtifacts(project, {
+      name: flags.name || project.identifier,
+      texturePng: texPng,
+      includeExports: !flags['no-exports'],
+      includeTurnaround: !flags['no-turnaround'],
+      showLocators: Boolean(flags['show-locators']),
+    });
+    const written = [];
+    for (const [rel, data] of Object.entries(artifacts)) {
+      writeFileEnsureDir(resolve(outDir, rel), data);
+      written.push({ path: rel, bytes: Buffer.byteLength(data) });
+    }
+    process.stdout.write(JSON.stringify({ out_dir: outDir, files: written }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'convert') {
+    const file = positionals[1];
+    const target = String(flags.to || 'bedrock').toLowerCase();
+    if (!file) throw new Error('Missing input file');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    if (flags['pack-uv']) packUVAtlas(project);
+    const texturePng = flags.texture ? readFileSync(resolve(flags.texture)) : extractEmbeddedTexturePNG(project);
+
+    let output;
+    let mtlSidecar = null;
+    if (['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'].includes(target)) {
+      output = JSON.stringify(compileProjectByTarget(project, target), null, 2) + '\n';
+    } else if (target === 'obj') {
+      if (texturePng && flags.out) {
+        const mtlFile = flags.out.replace(/\.obj$/i, '') + '.mtl';
+        const mtlName = basename(mtlFile);
+        output = exportOBJ(project, { mtlName });
+        mtlSidecar = { path: mtlFile, content: generateMTL(`${project.identifier || 'model'}_mat`, basename(flags.texture)) };
+      } else {
+        output = exportOBJ(project);
+      }
+    } else if (target === 'stl') {
+      output = exportSTL(project, { ascii: Boolean(flags.ascii) });
+    } else if (target === 'gltf') {
+      output = JSON.stringify(exportGLTF(project, { texturePng }), null, 2) + '\n';
+    } else {
+      throw new Error(`Unsupported export format '${target}'`);
+    }
+
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, output);
+      if (mtlSidecar) writeFileEnsureDir(mtlSidecar.path, mtlSidecar.content);
+      process.stdout.write(JSON.stringify({
+        saved: flags.out,
+        target,
+        mtl: mtlSidecar ? mtlSidecar.path : null,
+        embedded_texture: Boolean(texturePng && target === 'gltf'),
+        bytes: Buffer.byteLength(output),
+      }) + '\n');
+    } else {
+      process.stdout.write(output);
+    }
+    return 0;
+  }
+
+  if (cmd === 'texture-template') {
+    const file = positionals[1];
+    if (!file || !flags.out) throw new Error('Usage: bedrock-bb texture-template <file.json> -o sheet.png');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const tex = generateTemplateTexture(project, {
+      scale: flags.scale !== undefined ? Number(flags.scale) : 4,
+      background: !flags['no-bg'],
+    });
+    writeFileEnsureDir(flags.out, tex.png);
+    process.stdout.write(JSON.stringify({ saved: flags.out, width: tex.width, height: tex.height, bytes: tex.png.length }) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'render') {
+    const file = positionals[1];
+    if (!file || !flags.out) throw new Error('Usage: bedrock-bb render <file.json> -o preview.png');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    let width = 512, height = 512;
+    if (typeof flags.size === 'string' && flags.size.includes('x')) {
+      const [w, h] = flags.size.split('x').map(Number);
+      if (w > 0 && h > 0) { width = w; height = h; }
+    }
+    const embeddedPng = extractEmbeddedTexturePNG(project);
+    const texture = flags.texture
+      ? decodePNG(readFileSync(resolve(flags.texture)))
+      : (embeddedPng ? decodePNG(embeddedPng) : null);
+    let pose = null;
+    if (flags.anim) {
+      const animProj = parseAnyBedrockJSON(readJsonFile(flags.anim));
+      const anim = animProj.animations.find((a) => a.name === flags['anim-name']) || animProj.animations[0];
+      if (anim) {
+        const env = flags.env ? JSON.parse(flags.env) : {};
+        pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
+      }
+    } else if (flags['anim-name'] && project.animations?.length) {
+      const anim = project.animations.find((a) => a.name === flags['anim-name']) || project.animations[0];
+      const env = flags.env ? JSON.parse(flags.env) : {};
+      pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
+    }
+    const rendered = renderProjectPNG(project, {
+      width,
+      height,
+      view: flags.view || 'iso',
+      yaw: flags.yaw !== undefined ? Number(flags.yaw) : undefined,
+      pitch: flags.pitch !== undefined ? Number(flags.pitch) : undefined,
+      mode: flags.mode || (texture ? 'textured' : 'shaded'),
+      wireframe: Boolean(flags.wireframe),
+      showLocators: Boolean(flags['show-locators']),
+      grid: !flags['no-grid'],
+      texture,
+      pose,
+    });
+    writeFileEnsureDir(flags.out, rendered.png);
+    process.stdout.write(JSON.stringify({
+      saved: flags.out,
+      width: rendered.width,
+      height: rendered.height,
+      triangles: rendered.triangles,
+      textured: Boolean(texture),
+      bytes: rendered.png.length,
+    }) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'render-sheet') {
+    const file = positionals[1];
+    if (!file || !flags.out) throw new Error('Usage: bedrock-bb render-sheet <file.json> -o sheet.png');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    let cellWidth = 256, cellHeight = 256;
+    if (typeof flags.cell === 'string' && flags.cell.includes('x')) {
+      const [w, h] = flags.cell.split('x').map(Number);
+      if (w > 0 && h > 0) { cellWidth = w; cellHeight = h; }
+    }
+    const embeddedPng = extractEmbeddedTexturePNG(project);
+    const texture = flags.texture
+      ? decodePNG(readFileSync(resolve(flags.texture)))
+      : (embeddedPng ? decodePNG(embeddedPng) : null);
+    let frames = [];
+    if (flags.anim || (flags['anim-name'] && project.animations?.length)) {
+      const animProj = flags.anim ? parseAnyBedrockJSON(readJsonFile(flags.anim)) : project;
+      const anim = animProj.animations.find((a) => a.name === flags['anim-name']) || animProj.animations[0];
+      if (!anim) throw new Error('No animation found in animation source');
+      const count = Math.max(2, Math.min(16, Number(flags.frames ?? 6)));
+      const duration = Number(flags.duration ?? (anim.length > 0 ? anim.length : 1));
+      const env = flags.env ? JSON.parse(flags.env) : {};
+      for (let i = 0; i < count; i++) {
+        const t = (duration * i) / count;
+        frames.push({
+          view: flags.view || 'iso',
+          pose: sampleAnimationPose(anim, t, env).pose,
+        });
+      }
+    } else {
+      const views = typeof flags.views === 'string'
+        ? flags.views.split(',').map((s) => s.trim()).filter(Boolean)
+        : ['iso', 'front', 'right', 'back'];
+      frames = views.map((v) => ({ view: v }));
+    }
+
+    const sheet = renderContactSheetPNG(project, {
+      cellWidth,
+      cellHeight,
+      cols: flags.cols !== undefined ? Number(flags.cols) : undefined,
+      frames,
+      mode: flags.mode || (texture ? 'textured' : 'shaded'),
+      wireframe: Boolean(flags.wireframe),
+      showLocators: Boolean(flags['show-locators']),
+      grid: !flags['no-grid'],
+      texture,
+    });
+    writeFileEnsureDir(flags.out, sheet.png);
+    process.stdout.write(JSON.stringify({
+      saved: flags.out,
+      width: sheet.width,
+      height: sheet.height,
+      cols: sheet.cols,
+      rows: sheet.rows,
+      frames: sheet.frames,
+      triangles: sheet.triangles,
+      bytes: sheet.png.length,
+    }) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'molang') {
+    const expr = positionals[1] ?? '';
+    const env = flags.env ? JSON.parse(flags.env) : {};
+    const check = validateMolang(expr);
+    if (!check.ok) {
+      process.stdout.write(JSON.stringify({ ok: false, error: check.error }) + '\n');
+      return 1;
+    }
+    const value = evalMolang(expr, env);
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      value,
+      symbols: check.symbols,
+      unknown_math_functions: check.unknown_math_functions,
+      unknown_calls: check.unknown_calls,
+      unknown_namespaces: check.unknown_namespaces,
+    }) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'animate') {
+    const file = positionals[1];
+    if (!file) throw new Error('Missing animation file');
+    const animProj = parseAnyBedrockJSON(readJsonFile(file));
+    const anim = animProj.animations.find((a) => a.name === flags.name) || animProj.animations[0];
+    if (!anim) throw new Error('No animation found');
+    const env = flags.env ? JSON.parse(flags.env) : {};
+    const sampled = sampleAnimationPose(anim, Number(flags.time ?? 0), env);
+    process.stdout.write(JSON.stringify({ animation: anim.name, ...sampled }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'diff') {
+    const [fileA, fileB] = [positionals[1], positionals[2]];
+    if (!fileA || !fileB) throw new Error('Usage: bedrock-bb diff <a.json> <b.json>');
+    const a = parseAnyBedrockJSON(readJsonFile(fileA));
+    const b = parseAnyBedrockJSON(readJsonFile(fileB));
+    process.stdout.write(JSON.stringify(diffProjects(a, b), null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'mcp') {
+    startMcpStdioServer(resolve(flags.workspace || process.cwd()));
+    return 0;
+  }
+
+  if (cmd === 'serve') {
+    let authToken = flags['auth-token'] ? String(flags['auth-token']) : null;
+    if (!authToken && flags['token-file']) {
+      authToken = readFileSync(resolve(flags['token-file']), 'utf8').trim();
+    }
+    const srv = createBedrockServer({
+      host: flags.host || '127.0.0.1',
+      port: flags.port !== undefined ? Number(flags.port) : 8080,
+      workspace: flags.workspace || process.cwd(),
+      authToken,
+      generateToken: Boolean(flags['generate-token']),
+      unsafeNoAuth: Boolean(flags['unsafe-no-auth']),
+      apiOnly: Boolean(flags['api-only']),
+      rateLimitPerMin: flags['rate-limit'] !== undefined ? Number(flags['rate-limit']) : 120,
+      allowedHosts: typeof flags['allowed-hosts'] === 'string'
+        ? flags['allowed-hosts'].split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined,
+      allowedOrigins: typeof flags['allowed-origins'] === 'string'
+        ? flags['allowed-origins'].split(',').map((s) => s.trim()).filter(Boolean)
+        : undefined,
+    });
+
+    const addr = await srv.listen();
+    process.stdout.write(`bedrock-bb listening on http://${addr.host}:${addr.port}\n`);
+    if (srv.authToken && flags['generate-token']) {
+      process.stdout.write(`Generated Bearer token (save securely): ${srv.authToken}\n`);
+    }
+    if (srv.unsafeNoAuth) {
+      process.stderr.write(`WARNING: Running on ${addr.host}:${addr.port} WITHOUT authentication (--unsafe-no-auth). Do not expose to untrusted networks!\n`);
+    }
+
+    const shutdown = () => {
+      srv.close().then(() => process.exit(0));
+    };
+    process.on('SIGINT', shutdown);
+    process.on('SIGTERM', shutdown);
+    return new Promise(() => {}); // keep alive until signal
+  }
+
+  throw new Error(`Unknown command '${cmd}'. Run 'bedrock-bb help' for usage.`);
+}

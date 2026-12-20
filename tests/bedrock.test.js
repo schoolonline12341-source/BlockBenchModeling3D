@@ -1,0 +1,835 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+
+import { parseBedrockGeometry, compileBedrockGeometry, mergeIntoBedrockFile, listGeometries } from '../src/core/codecs/bedrock.js';
+import { parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from '../src/core/codecs/bedrock-old.js';
+import { parseBedrockAnimations, compileBedrockAnimations, sampleAnimationPose } from '../src/core/codecs/animation.js';
+import { parseAnimationControllers, compileAnimationControllers } from '../src/core/codecs/animation-controller.js';
+import { parseVoxelShape, compileVoxelShape } from '../src/core/codecs/voxel-shape.js';
+import { parseBBModel, compileBBModel } from '../src/core/codecs/bbmodel.js';
+import { exportOBJ, exportSTL, exportGLTF, generateMTL, triangulateProject } from '../src/core/codecs/exporters.js';
+import { evalMolang, validateMolang, invertMolang } from '../src/core/molang.js';
+import { computeBoxUVRects, packUVAtlas, generateTemplateTexture, findBoxUVOverlaps } from '../src/core/uv.js';
+import { decodePNG, encodePNG } from '../src/core/png.js';
+import { renderContactSheetPNG, renderProjectPNG } from '../src/core/renderer.js';
+import { validateProject } from '../src/core/validator.js';
+import { createPresetProject, applyProjectOp, applyAnimationOp, diffProjects, ProjectHistory } from '../src/core/ops.js';
+import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
+import { applyShapeBuilder } from '../src/core/shapes.js';
+import { getCapabilities } from '../src/core/capabilities.js';
+import { createBedrockServer } from '../src/server/http-server.js';
+import { resolveJailedPath, isHostAllowed } from '../src/server/security.js';
+
+const ROOT = resolve(import.meta.dirname, '..');
+const CLI = join(ROOT, 'bin/bedrock-bb.js');
+const BOT_GEO = JSON.parse(readFileSync(join(ROOT, 'examples/guardian_bot.geo.json'), 'utf8'));
+const BOT_ANIM = JSON.parse(readFileSync(join(ROOT, 'examples/guardian_bot.animation.json'), 'utf8'));
+
+test('modern Bedrock geometry round-trip preserves X-flips, rotations, bindings, locators, nulls, and texture_meshes', () => {
+  const input = {
+    format_version: '1.21.0',
+    'minecraft:geometry': [{
+      description: {
+        identifier: 'geometry.test_entity',
+        texture_width: 64,
+        texture_height: 32,
+        visible_bounds_width: 2,
+        visible_bounds_height: 3,
+        visible_bounds_offset: [0, 1.5, 0],
+      },
+      bones: [{
+        name: 'root',
+        pivot: [3, 12, -1],
+        rotation: [10, -20, 5],
+        binding: 'q.item_slot_to_bone_name(c.item_slot)',
+        cubes: [
+          {
+            origin: [1, 2, 3],
+            size: [4, 5, 6],
+            pivot: [3, 4, 5],
+            rotation: [15, -25, 30],
+            inflate: 0.25,
+            uv: {
+              north: { uv: [0, 0], uv_size: [4, 5], uv_rotation: 90, material_instance: 'mat_front' },
+              up: { uv: [10, 10], uv_size: [-4, -6] },
+              down: { uv: [20, 10], uv_size: [-4, -6] },
+            },
+          },
+        ],
+        locators: {
+          muzzle: { offset: [2, 10, -4], rotation: [5, -10, 15], ignore_inherited_scale: true },
+          _null_anchor: [-3, 8, 1],
+        },
+        texture_meshes: [
+          { texture: 'blade.png', position: [2, 5, 1], rotation: [0, 90, 0], local_pivot: [1, 2, 3], scale: [1.5, 1.5, 1] },
+        ],
+      }],
+    }],
+  };
+
+  const proj = parseBedrockGeometry(input);
+  // Check exact Blockbench X-flip math
+  assert.deepEqual(proj.bones[0].origin, [-3, 12, -1]);
+  assert.deepEqual(proj.bones[0].rotation, [-10, 20, 5]);
+  assert.deepEqual(proj.cubes[0].from, [-5, 2, 3]);
+  assert.deepEqual(proj.cubes[0].to, [-1, 7, 9]);
+  assert.deepEqual(proj.cubes[0].rotation, [-15, 25, 30]);
+  assert.deepEqual(proj.cubes[0].faces.up.uv, [6, 4]);
+  assert.deepEqual(proj.cubes[0].faces.up.uv_size, [4, 6]);
+  assert.equal(proj.locators[0].name, 'muzzle');
+  assert.equal(proj.null_objects[0].name, 'anchor');
+
+  const out = compileBedrockGeometry(proj);
+  assert.equal(out.format_version, '1.21.0');
+  const b = out['minecraft:geometry'][0].bones[0];
+  assert.deepEqual(b.pivot, [3, 12, -1]);
+  assert.deepEqual(b.rotation, [10, -20, 5]);
+  assert.deepEqual(b.cubes[0].origin, [1, 2, 3]);
+  assert.deepEqual(b.cubes[0].pivot, [3, 4, 5]);
+  assert.deepEqual(b.cubes[0].rotation, [15, -25, 30]);
+  assert.deepEqual(b.cubes[0].uv.up.uv, [10, 10]);
+  assert.deepEqual(b.cubes[0].uv.up.uv_size, [-4, -6]);
+  assert.equal(b.cubes[0].uv.north.uv_rotation, 90);
+  assert.equal(b.cubes[0].uv.north.material_instance, 'mat_front');
+  assert.deepEqual(b.locators._null_anchor, [-3, 8, 1]);
+  assert.deepEqual(b.texture_meshes[0].position, [2, 5, 1]);
+  assert.deepEqual(b.texture_meshes[0].local_pivot, [1, 2, 3]);
+});
+
+test('format_version escalates automatically to 1.21.110 when display transforms exist', () => {
+  const proj = createPresetProject('block', 'demo_block');
+  proj.display_transforms.gui = { translation: [0, 0, 0], rotation: [30, 45, 0], scale: [0.625, 0.625, 0.625] };
+  const geo = compileBedrockGeometry(proj);
+  assert.equal(geo.format_version, '1.21.110');
+  assert.ok(geo['minecraft:geometry'][0].item_display_transforms.gui);
+});
+
+test('multi-geometry merge overwrites matching identifier and appends new ones', () => {
+  const p1 = createPresetProject('crate', 'crate_a');
+  const p2 = createPresetProject('crate', 'crate_b');
+  const f1 = compileBedrockGeometry(p1);
+  const merged = mergeIntoBedrockFile(f1, p2);
+  assert.equal(listGeometries(merged).length, 2);
+  const replaced = mergeIntoBedrockFile(merged, p1);
+  assert.equal(listGeometries(replaced).length, 2);
+});
+
+test('legacy 1.8/1.10 Bedrock format round-trip converts cleanly to/from modern', () => {
+  const proj = parseBedrockGeometry(BOT_GEO);
+  const legacy = compileLegacyBedrockGeometry(proj);
+  assert.ok(legacy['geometry.guardian_bot']);
+  const reparsed = parseLegacyBedrockGeometry(legacy);
+  assert.equal(reparsed.bones.length, proj.bones.length);
+  assert.equal(reparsed.cubes.length, proj.cubes.length);
+});
+
+test('voxel_shape translates [-8,0,-8] <-> [+8,0,+8] accurately', () => {
+  const vs = {
+    format_version: '1.21.110',
+    'minecraft:voxel_shape': {
+      description: { identifier: 'demo:slab' },
+      shape: { boxes: [{ min: [0, 0, 0], max: [16, 8, 16] }] },
+    },
+  };
+  const proj = parseVoxelShape(vs);
+  assert.deepEqual(proj.bounding_boxes[0].from, [-8, 0, -8]);
+  assert.deepEqual(proj.bounding_boxes[0].to, [8, 8, 8]);
+  const out = compileVoxelShape(proj);
+  assert.deepEqual(out['minecraft:voxel_shape'].shape.boxes[0], { min: [0, 0, 0], max: [16, 8, 16] });
+});
+
+test('bbmodel round-trip preserves Bedrock structure and rejects non-Bedrock formats', () => {
+  const proj = parseBedrockGeometry(BOT_GEO);
+  const bb = compileBBModel(proj);
+  const reparsed = parseBBModel(bb);
+  assert.equal(reparsed.bones.length, proj.bones.length);
+  assert.equal(reparsed.cubes.length, proj.cubes.length);
+  assert.throws(() => parseBBModel({ meta: { model_format: 'java_block' }, elements: [] }), /Bedrock formats only/);
+});
+
+test('Box UV layout, mirror swap, atlas packer, and PNG template encode/decode round-trip', () => {
+  const proj = createPresetProject('humanoid', 'atlas_test');
+  const atlas = packUVAtlas(proj, { mode: 'box_uv', padding: 1 });
+  assert.ok(atlas.texture_width >= 16 && atlas.texture_height >= 16);
+  const overlaps = findBoxUVOverlaps(proj);
+  assert.equal(overlaps.overlaps.length, 0);
+  assert.equal(overlaps.out_of_bounds_pixels, 0);
+
+  const sampleCube = proj.cubes[0];
+  const normalRects = computeBoxUVRects({ ...sampleCube, mirror_uv: false });
+  const mirroredRects = computeBoxUVRects({ ...sampleCube, mirror_uv: true });
+  assert.notDeepEqual(normalRects.east, mirroredRects.east);
+
+  const tpl = generateTemplateTexture(proj, { scale: 2, background: true });
+  const decoded = decodePNG(tpl.png);
+  assert.equal(decoded.width, tpl.width);
+  assert.equal(decoded.height, tpl.height);
+  assert.deepEqual(decoded.rgba.slice(0, 16), tpl.rgba.slice(0, 16));
+});
+
+test('Molang AST parser/evaluator handles Bedrock degrees trig, ternary, blocks, and safely rejects injection', () => {
+  assert.ok(Math.abs(evalMolang('math.sin(90)') - 1) < 1e-6);
+  assert.ok(Math.abs(evalMolang('math.cos(180)') + 1) < 1e-6);
+  assert.equal(evalMolang('t.x = 3; t.y = t.x * 4; return t.y + 2;'), 14);
+  assert.equal(evalMolang('q.ground_speed > 0.5 ? 10 : -5', { ground_speed: 1.2 }), 10);
+  assert.equal(evalMolang('math.clamp(math.lerp(0, 100, 0.5), 10, 40)'), 40);
+  assert.equal(invertMolang('q.head_x_rotation'), '-q.head_x_rotation');
+  assert.equal(invertMolang('-q.head_x_rotation'), 'q.head_x_rotation');
+  assert.equal(validateMolang('math.sin(q.anim_time * 360)').ok, true);
+  assert.equal(validateMolang('process.exit(1)').ok, true); // parses as unknown call
+  assert.throws(() => evalMolang('process.exit(1)'), /Unknown Molang function/);
+});
+
+test('Bedrock animations & animation controllers round-trip and sample poses accurately', () => {
+  const anims = parseBedrockAnimations(BOT_ANIM);
+  assert.equal(anims.length, 2);
+  const compiled = compileBedrockAnimations(anims);
+  assert.equal(compiled.format_version, '1.8.0');
+  assert.ok(compiled.animations['animation.guardian_bot.walk']);
+
+  const sampled = sampleAnimationPose(anims[0], 0.25);
+  assert.ok(Math.abs(Math.abs(sampled.pose.rightArm.rotation[0]) - 30) < 1e-4);
+
+  const idleMid = sampleAnimationPose(anims[1], 1.0);
+  assert.ok(Math.abs(idleMid.pose.body.position[1] - 0.75) < 1e-3);
+
+  const ctrlIn = {
+    format_version: '1.10.0',
+    animation_controllers: {
+      'controller.animation.bot.move': {
+        initial_state: 'idle',
+        states: {
+          idle: { animations: ['idle'], transitions: [{ walk: 'q.ground_speed > 0.1' }] },
+          walk: { animations: ['walk'], transitions: [{ idle: 'q.ground_speed <= 0.1' }] },
+        },
+      },
+    },
+  };
+  const ctrls = parseAnimationControllers(ctrlIn);
+  const ctrlOut = compileAnimationControllers(ctrls);
+  assert.deepEqual(ctrlOut, ctrlIn);
+});
+
+test('validator catches bone cycles, missing parents, block 30x30x30 limit, attachable binding, and bad Molang', () => {
+  const proj = createPresetProject('block', 'oversized_block');
+  proj.cubes[0].to = [40, 12, 8]; // violates 30x30x30
+  proj.bones.push({ ...proj.bones[0], name: 'a', parent: 'b' });
+  proj.bones.push({ ...proj.bones[0], name: 'b', parent: 'a' });
+  proj.bones.push({ ...proj.bones[0], name: 'orphan', parent: 'ghost' });
+  proj.is_attachable = true;
+  const rep = validateProject(proj);
+  assert.equal(rep.valid, false);
+  const checks = new Set(rep.issues.map((i) => i.check));
+  assert.ok(checks.has('cube_size_limit'));
+  assert.ok(checks.has('bone_cycle'));
+  assert.ok(checks.has('missing_parent'));
+  assert.ok(checks.has('bedrock_binding'));
+});
+
+test('exporters produce valid OBJ, binary/ASCII STL, and embedded glTF 2.0', () => {
+  const proj = parseBedrockGeometry(BOT_GEO);
+  const tris = triangulateProject(proj);
+  assert.equal(tris.length, proj.cubes.length * 12);
+
+  const obj = exportOBJ(proj);
+  assert.match(obj, /^o guardian_bot/m);
+  assert.match(obj, /^f /m);
+
+  const stlBin = exportSTL(proj);
+  assert.equal(stlBin.length, 84 + tris.length * 50);
+  assert.equal(stlBin.readUInt32LE(80), tris.length);
+
+  const stlAscii = exportSTL(proj, { ascii: true }).toString('utf8');
+  assert.match(stlAscii, /^solid guardian_bot/);
+
+  const gltf = exportGLTF(proj);
+  assert.equal(gltf.asset.version, '2.0');
+  assert.equal(gltf.accessors[0].count, tris.length * 3);
+  assert.ok(gltf.buffers[0].uri.startsWith('data:application/octet-stream;base64,'));
+});
+
+test('headless software 3D renderer generates non-blank PNG frames for static and animated poses', () => {
+  const proj = parseBedrockGeometry(BOT_GEO);
+  const anims = parseBedrockAnimations(BOT_ANIM);
+  const pose = sampleAnimationPose(anims[0], 0.25).pose;
+
+  const r1 = renderProjectPNG(proj, { width: 128, height: 128, view: 'iso', mode: 'shaded', wireframe: true });
+  const r2 = renderProjectPNG(proj, { width: 128, height: 128, view: 'iso', mode: 'shaded', wireframe: true, pose });
+  const dec1 = decodePNG(r1.png);
+  assert.equal(dec1.width, 128);
+  assert.equal(dec1.height, 128);
+  assert.ok(!r1.png.equals(r2.png), 'animated pose render must differ from rest pose render');
+
+  // Verify PNG round-trip helper directly
+  const px = new Uint8Array([255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 255, 255]);
+  assert.deepEqual(decodePNG(encodePNG(2, 2, px)).rgba, px);
+});
+
+test('ops mirror, diff, and Undo/Redo history behave deterministically', () => {
+  const p = createPresetProject('crate', 'mirror_demo');
+  const hist = new ProjectHistory(p);
+  applyProjectOp(p, { type: 'add_bone', name: 'armL', parent: 'root', origin: [4, 6, 0] });
+  applyProjectOp(p, { type: 'add_cube', name: 'armL_cube', bone: 'armL', from: [4, 2, -1], to: [6, 8, 1] });
+  applyProjectOp(p, { type: 'mirror_bone', bone: 'armL', new_name: 'armR' });
+  hist.push(p);
+
+  const d = diffProjects(hist.states[0], hist.current());
+  assert.deepEqual(d.added_bones, ['armL', 'armR']);
+  assert.equal(d.cube_count_delta, 2);
+
+  const undone = hist.undo();
+  assert.equal(undone.bones.length, 1);
+  const redone = hist.redo();
+  assert.equal(redone.bones.length, 3);
+});
+
+test('security helpers block path traversal, dotfiles, symlink escapes, and foreign Host headers', () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bb-sec-'));
+  const outside = mkdtempSync(join(tmpdir(), 'bb-out-'));
+  try {
+    writeFileSync(join(outside, 'secret.json'), '{}');
+    symlinkSync(join(outside, 'secret.json'), join(tmp, 'link.json'));
+    writeFileSync(join(tmp, 'ok.json'), '{}');
+
+    assert.equal(resolveJailedPath(tmp, 'ok.json', { mustBeFile: true }), resolve(tmp, 'ok.json'));
+    assert.throws(() => resolveJailedPath(tmp, '../etc/passwd'));
+    assert.throws(() => resolveJailedPath(tmp, '/etc/passwd'));
+    assert.throws(() => resolveJailedPath(tmp, '.env'));
+    assert.throws(() => resolveJailedPath(tmp, 'link.json'));
+
+    assert.equal(isHostAllowed('127.0.0.1:8080', ['127.0.0.1', 'localhost']), true);
+    assert.equal(isHostAllowed('8080-abc123.e2b.app', ['*.e2b.app']), true);
+    assert.equal(isHostAllowed('evil.example.com', ['127.0.0.1', '*.e2b.app']), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+    rmSync(outside, { recursive: true, force: true });
+  }
+});
+
+test('HTTP server enforces auth on 0.0.0.0, rejects bad Host/CSRF/unauth, and serves valid API + PNG + UI', async () => {
+  // Refuse unauthenticated non-loopback bind
+  assert.throws(() => createBedrockServer({ host: '0.0.0.0', port: 0 }), /Refusing to bind/);
+
+  const srv = createBedrockServer({
+    host: '127.0.0.1',
+    port: 0,
+    authToken: 'test-secret-token-1234567890',
+    workspace: ROOT,
+  });
+  const addr = await srv.listen();
+
+  function req(path, opts = {}) {
+    return new Promise((res, rej) => {
+      const r = http.request({
+        host: '127.0.0.1',
+        port: addr.port,
+        path,
+        method: opts.method || 'GET',
+        headers: opts.headers || {},
+      }, (resp) => {
+        const chunks = [];
+        resp.on('data', (c) => chunks.push(c));
+        resp.on('end', () => res({ status: resp.statusCode, headers: resp.headers, body: Buffer.concat(chunks) }));
+      });
+      r.on('error', rej);
+      if (opts.body) r.write(opts.body);
+      r.end();
+    });
+  }
+
+  try {
+    // Public health check
+    const health = await req('/health');
+    assert.equal(health.status, 200);
+    assert.equal(health.headers['x-content-type-options'], 'nosniff');
+
+    // UI loads cleanly with relative URLs only
+    const ui = await req('/');
+    assert.equal(ui.status, 200);
+    assert.match(ui.body.toString('utf8'), /\/api\/render/);
+    assert.doesNotMatch(ui.body.toString('utf8'), /127\.0\.0\.1|localhost/);
+
+    // Reject foreign Host (DNS rebinding)
+    const badHost = await req('/health', { headers: { Host: 'evil.com' } });
+    assert.equal(badHost.status, 403);
+
+    // Reject missing/invalid token
+    const noAuth = await req('/api/info');
+    assert.equal(noAuth.status, 401);
+    const badAuth = await req('/api/info', { headers: { Authorization: 'Bearer wrong' } });
+    assert.equal(badAuth.status, 401);
+
+    // Reject non-JSON POST (CSRF defense)
+    const badCt = await req('/api/validate', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer test-secret-token-1234567890', 'Content-Type': 'text/plain' },
+      body: '{}',
+    });
+    assert.equal(badCt.status, 415);
+
+    // Authorized validate + render + traversal reject
+    const authHeaders = { Authorization: 'Bearer test-secret-token-1234567890', 'Content-Type': 'application/json' };
+    const valRes = await req('/api/validate', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ model: BOT_GEO }),
+    });
+    assert.equal(valRes.status, 200);
+    assert.equal(JSON.parse(valRes.body.toString('utf8')).validation.valid, true);
+
+    const renRes = await req('/api/render', {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ model: BOT_GEO, width: 96, height: 96 }),
+    });
+    assert.equal(renRes.status, 200);
+    assert.equal(renRes.headers['content-type'], 'image/png');
+    assert.equal(decodePNG(renRes.body).width, 96);
+
+    const trav = await req('/api/files/read?path=../../etc/passwd', {
+      headers: { Authorization: 'Bearer test-secret-token-1234567890' },
+    });
+    assert.equal(trav.status, 403);
+  } finally {
+    await srv.close();
+  }
+});
+
+test('CLI end-to-end and MCP stdio protocol work cleanly', async () => {
+  const tmp = mkdtempSync(join(tmpdir(), 'bb-cli-'));
+  try {
+    const outPng = join(tmp, 'bot.png');
+    const outObj = join(tmp, 'bot.obj');
+    const vOut = execFileSync(process.execPath, [CLI, 'validate', join(ROOT, 'examples/guardian_bot.geo.json')], { encoding: 'utf8' });
+    assert.equal(JSON.parse(vOut).valid, true);
+
+    execFileSync(process.execPath, [CLI, 'render', join(ROOT, 'examples/guardian_bot.geo.json'), '-o', outPng, '--size', '128x128', '--anim', join(ROOT, 'examples/guardian_bot.animation.json'), '--anim-name', 'animation.guardian_bot.walk', '--time', '0.25']);
+    assert.equal(decodePNG(readFileSync(outPng)).width, 128);
+
+    execFileSync(process.execPath, [CLI, 'convert', join(ROOT, 'examples/guardian_bot.geo.json'), '--to', 'obj', '-o', outObj]);
+    assert.match(readFileSync(outObj, 'utf8'), /o guardian_bot/);
+
+    // MCP stdio handshake & tool call
+    const mcpResponses = await new Promise((res, rej) => {
+      const child = spawn(process.execPath, [CLI, 'mcp', '--workspace', ROOT], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+      child.on('error', rej);
+      child.on('close', () => {
+        res(out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+      });
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: {} }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 2, method: 'tools/list' }) + '\n');
+      child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bedrock_molang_eval', arguments: { expression: 'math.sin(90) * 45' } } }) + '\n');
+      child.stdin.end();
+    });
+    assert.equal(mcpResponses.length, 3);
+    assert.equal(mcpResponses[0].result.serverInfo.name, 'bedrock-bb');
+    assert.ok(mcpResponses[1].result.tools.length >= 16);
+    assert.equal(JSON.parse(mcpResponses[2].result.content[0].text).value, 45);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Phase 2: painter UV-aware pixel art, materials, auto_shade, inspect, and UV map description', () => {
+  const proj = createPresetProject('humanoid', 'painted_hero');
+  const uvMap = describeCubeUVMap(proj);
+  assert.ok(uvMap.some((c) => c.name === 'head_cube'));
+
+  const painted = runPaintPipeline(proj, [
+    { type: 'fill_cube', cube: 'all', color: '#4d657a' },
+    { type: 'material', cube: 'torso', style: 'metal', base: '#7c8b99', accent: '#c0cfde', amount: 16, seed: 42 },
+    { type: 'material', cube: 'right_leg', style: 'wood', base: '#8a5a3c', amount: 12 },
+    { type: 'material', cube: 'left_leg', style: 'bricks', base: '#9e5347', accent: '#c7b8a8' },
+    { type: 'draw_pattern', cube: 'head_cube', face: 'north', x: 1, y: 2, rows: ['BB..BB', '......', '.YYYY.'], palette: { B: '#38f6ff', Y: '#ffd54f' } },
+    { type: 'auto_shade', cube: 'all', strength: 0.2, edge_highlight: true },
+    { type: 'copy_rect', src_x: 0, src_y: 0, w: 4, h: 4, dst_x: 56, dst_y: 56, flip_x: true },
+    { type: 'flood_fill', x: 60, y: 60, color: '#223344', tolerance: 5 },
+    { type: 'border', cube: 'torso', face: 'north', color: '#1b2631', thickness: 1 },
+  ]);
+  const dec = decodePNG(painted.png);
+  assert.equal(dec.width, proj.texture_width);
+  assert.equal(dec.height, proj.texture_height);
+
+  const info = inspectTexture(painted.texture, proj);
+  assert.ok(info.unique_colors >= 6);
+  assert.ok(info.uv_coverage.coverage_ratio >= 0.99, `Expected full UV coverage, got ${info.uv_coverage.coverage_ratio}`);
+
+  // Textured render + contact sheet PNG
+  const rTex = renderProjectPNG(proj, { width: 128, height: 128, view: 'iso', mode: 'textured', texture: dec, showLocators: true });
+  assert.equal(decodePNG(rTex.png).width, 128);
+  const sheet = renderContactSheetPNG(proj, { cellWidth: 64, cellHeight: 64, views: ['iso', 'front', 'right', 'back'], mode: 'textured', texture: dec });
+  const sheetDec = decodePNG(sheet.png);
+  assert.equal(sheetDec.width, 128);
+  assert.equal(sheetDec.height, 128);
+});
+
+test('Phase 2: procedural shapes, recursive mirror/duplicate, UV rotation validation, Molang warnings, and embedded glTF/OBJ+MTL', () => {
+  const proj = createPresetProject('empty', 'mecha_test');
+  applyProjectOp(proj, { type: 'add_bone', name: 'legL', parent: 'root', origin: [-4, 10, 0] });
+  applyProjectOp(proj, { type: 'add_cube', name: 'legL_upper', bone: 'legL', from: [-6, 5, -2], to: [-2, 10, 2] });
+  applyProjectOp(proj, { type: 'add_bone', name: 'legL_shin', parent: 'legL', origin: [-4, 5, 0] });
+  applyProjectOp(proj, { type: 'add_cube', name: 'legL_lower', bone: 'legL_shin', from: [-5.5, 0, -1.5], to: [-2.5, 5, 1.5] });
+  applyProjectOp(proj, { type: 'add_locator', name: 'foot_L', bone: 'legL_shin', position: [-4, 0, 0] });
+
+  const mir = applyProjectOp(proj, { type: 'mirror_bone', bone: 'legL', new_name: 'legR' });
+  assert.equal(mir.bones_created, 2);
+  assert.equal(mir.cubes_created, 2);
+  assert.equal(mir.locators_created, 1);
+
+  // Build every procedural shape
+  const shapes = [
+    { shape: 'cylinder', name: 'wheel', bone: 'root', center: [0, 8, 0], radius: 4, height: 3, segments: 8, axis: 'x' },
+    { shape: 'tube', name: 'strut', bone: 'root', from: [0, 0, 0], to: [4, 8, 2], width: 1.5, depth: 1.5 },
+    { shape: 'arch', name: 'halo', bone: 'root', center: [0, 12, 0], radius: 6, segments: 5 },
+    { shape: 'pyramid', name: 'spire', bone: 'root', center: [0, 14, 0], base_radius: 4, height: 6, layers: 4 },
+    { shape: 'dome', name: 'cap', bone: 'root', center: [0, 10, 0], base_radius: 5, height: 4, layers: 3 },
+    { shape: 'extrude_grid', name: 'crest', bone: 'root', origin: [-2, 16, 0], cell_size: 1, thickness: 1, grid: ['.X.', 'XXX', '.X.'] },
+  ];
+  for (const s of shapes) {
+    const res = applyShapeBuilder(proj, s);
+    assert.ok(res.length > 0, `Shape ${s.shape} must emit cubes`);
+  }
+
+  // Transform, duplicate, per-face UV, display transform, animation & controller authoring
+  applyProjectOp(proj, { type: 'duplicate_cube', target: 'legL_upper', new_name: 'legL_plate', offset: [0, 0, -1] });
+  applyProjectOp(proj, { type: 'set_display_transform', slot: 'gui', translation: [0, 1, 0], rotation: [30, 45, 0], scale: [0.6, 0.6, 0.6] });
+  applyProjectOp(proj, { type: 'pack_uv', mode: 'box_uv' });
+  applyProjectOp(proj, { type: 'set_face_uv', cube: 'legL_plate', face: 'north', uv: [0, 0], uv_size: [4, 4], rotation: 90 });
+  applyProjectOp(proj, { type: 'add_animation', name: 'animation.mecha.idle', loop: 'loop', length: 2 });
+  applyProjectOp(proj, { type: 'add_keyframe', animation: 'animation.mecha.idle', bone: 'legL', channel: 'rotation', time: 0, value: [0, 0, 0] });
+  applyProjectOp(proj, { type: 'add_keyframe', animation: 'animation.mecha.idle', bone: 'legL', channel: 'rotation', time: 1, value: [15, 0, 0] });
+  applyProjectOp(proj, { type: 'add_effect_keyframe', animation: 'animation.mecha.idle', effect_type: 'sound', time: 0.5, effect: 'step' });
+  applyProjectOp(proj, { type: 'add_animation_controller', name: 'controller.animation.mecha', initial_state: 'idle' });
+  applyProjectOp(proj, { type: 'add_controller_state', controller: 'controller.animation.mecha', state: 'idle', animations: ['idle'] });
+
+  // Validation catches invalid uv_rotation & per-face OOB
+  const badCube = proj.cubes.find((c) => c.name === 'legL_plate');
+  badCube.faces.north.rotation = 45;
+  badCube.faces.south.uv = [999, 999];
+  const rep = validateProject(proj);
+  assert.ok(rep.issues.some((i) => i.check === 'uv_rotation' && i.severity === 'error'));
+  assert.ok(rep.issues.some((i) => i.check === 'per_face_uv_bounds'));
+
+  // Molang detects unknown namespace & non-math calls
+  const mBad = validateMolang('qury.anim_time + process.exit(1)');
+  assert.ok(mBad.unknown_namespaces.includes('qury'));
+  assert.ok(mBad.unknown_namespaces.includes('process'));
+  assert.ok(mBad.unknown_calls.includes('process.exit'));
+
+  // Embedded texture in glTF 2.0 & OBJ + MTL
+  const tex = runPaintPipeline(proj, [{ type: 'fill_canvas', color: '#446688' }]);
+  const gltf = exportGLTF(proj, { texturePng: tex.png });
+  assert.equal(gltf.samplers[0].magFilter, 9728);
+  assert.ok(gltf.images[0].uri.startsWith('data:image/png;base64,'));
+  assert.equal(gltf.meshes[0].primitives[0].material, 0);
+
+  const obj = exportOBJ(proj, { mtlName: 'mecha.mtl' });
+  assert.match(obj, /mtllib mecha\.mtl/);
+  assert.match(generateMTL('mecha_mat', 'mecha.png'), /map_Kd mecha\.png/);
+
+  assert.ok(getCapabilities().procedural_shapes.cylinder);
+  const sword = createPresetProject('sword');
+  assert.equal(sword.is_attachable, true);
+  assert.equal(sword.locators[0].name, 'tip');
+
+  // applyAnimationOp helper
+  const animRes = applyAnimationOp([], { type: 'add_keyframe', animation: 'a.test', bone: 'root', channel: 'rotation', time: 1, value: [0, 90, 0] });
+  assert.equal(animRes.animations[0].length, 1);
+});
+
+test('Phase 2: HTTP 413 clean response, new paint/sheet/animate/capabilities endpoints, and CLI negative numeric flags', async () => {
+  const srv = createBedrockServer({ host: '127.0.0.1', port: 0, maxBodyBytes: 2048, workspace: ROOT });
+  const addr = await srv.listen();
+  const req = (path, opts = {}) => new Promise((res, rej) => {
+    const r = http.request({ host: '127.0.0.1', port: addr.port, path, method: opts.method || 'GET', headers: opts.headers || {} }, (resp) => {
+      const chunks = [];
+      resp.on('data', (c) => chunks.push(c));
+      resp.on('end', () => res({ status: resp.statusCode, headers: resp.headers, body: Buffer.concat(chunks) }));
+    });
+    r.on('error', rej);
+    if (opts.body) r.write(opts.body);
+    r.end();
+  });
+  try {
+    const cap = await req('/api/capabilities');
+    assert.equal(cap.status, 200);
+    assert.ok(JSON.parse(cap.body.toString('utf8')).paint_ops.draw_pattern);
+
+    const big = await req('/api/validate', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ pad: 'x'.repeat(5000) }),
+    });
+    assert.equal(big.status, 413);
+
+    const paint = await req('/api/paint?format=json', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: BOT_GEO, ops: [{ type: 'fill_cube', cube: 'all', color: '#4488cc' }] }),
+    });
+    assert.equal(paint.status, 200);
+    const pJson = JSON.parse(paint.body.toString('utf8'));
+    assert.ok(pJson.png_base64.length > 20);
+
+    const sheet = await req('/api/render-sheet', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ model: BOT_GEO, cell_width: 64, cell_height: 64, views: ['iso', 'front'], texture_base64: pJson.png_base64 }),
+    });
+    assert.equal(sheet.status, 200);
+    assert.equal(decodePNG(sheet.body).width, 128);
+  } finally {
+    await srv.close();
+  }
+
+  // CLI negative numeric flags (--yaw -45 --pitch -20)
+  const tmp = mkdtempSync(join(tmpdir(), 'bb-neg-'));
+  try {
+    const outPng = join(tmp, 'neg.png');
+    const out = execFileSync(process.execPath, [CLI, 'render', join(ROOT, 'examples/guardian_bot.geo.json'), '-o', outPng, '--yaw', '-45', '--pitch', '-20', '--size', '64x64'], { encoding: 'utf8' });
+    assert.equal(JSON.parse(out).width, 64);
+    assert.equal(decodePNG(readFileSync(outPng)).height, 64);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('Workspace-storage AI agent round-trip via MCP (23 tools) and HTTP API preserves .bbmodel names, embedded PNG, animations, controllers, and packs', async () => {
+  const ws = mkdtempSync(join(tmpdir(), 'bb-ws-agent-'));
+  try {
+    // 1. Multi-turn MCP session strictly using jailed workspace storage (no direct fs writes!)
+    const rpc = (calls) => new Promise((res, rej) => {
+      const child = spawn(process.execPath, [CLI, 'mcp', '--workspace', ws], { stdio: ['pipe', 'pipe', 'pipe'] });
+      let out = '';
+      child.stdout.on('data', (d) => { out += d.toString('utf8'); });
+      child.on('error', rej);
+      child.on('close', () => {
+        res(out.trim().split('\n').filter(Boolean).map((l) => JSON.parse(l)));
+      });
+      for (const c of calls) child.stdin.write(JSON.stringify(c) + '\n');
+      child.stdin.end();
+    });
+
+    const responses = await rpc([
+      { jsonrpc: '2.0', id: 1, method: 'tools/list', params: {} },
+      {
+        jsonrpc: '2.0', id: 2, method: 'tools/call',
+        params: {
+          name: 'bedrock_create',
+          arguments: {
+            identifier: 'lantern_golem',
+            ops: [
+              { type: 'add_bone', name: 'root', origin: [0, 0, 0] },
+              { type: 'add_bone', name: 'body', parent: 'root', origin: [0, 10, 0] },
+              { type: 'add_cube', name: 'torso', bone: 'body', from: [-5, 6, -4], to: [5, 16, 4] },
+              { type: 'add_cube', name: 'visor', bone: 'body', from: [-3, 12, -4.6], to: [3, 14, -4] },
+              { type: 'add_shape', shape: 'dome', name: 'hat', bone: 'body', center: [0, 16, 0], radius: 4.5, height: 3, layers: 3 },
+              { type: 'add_bone', name: 'arm_L', parent: 'body', origin: [5, 14, 0] },
+              { type: 'add_cube', name: 'arm_L_seg', bone: 'arm_L', from: [5, 6, -1.5], to: [8, 15, 1.5] },
+              { type: 'mirror_bone', bone: 'arm_L', new_name: 'arm_R' },
+              { type: 'add_locator', name: 'flame', bone: 'body', position: [0, 10, -4.6] },
+            ],
+            pack_uv: true,
+            paint_ops: [
+              { type: 'material', cube: 'all', material: 'stone', color: '#5c6672', color2: '#39414b' },
+              { type: 'material', cube: 'hat_*', material: 'metal', color: '#c48a46', color2: '#6e471e', rivets: true },
+              { type: 'auto_shade', cube: 'all' },
+            ],
+            output_path: 'projects/lantern_golem.bbmodel',
+          },
+        },
+      },
+      // Re-open .bbmodel from disk in next tool call — named cubes & embedded texture MUST survive!
+      { jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'bedrock_info', arguments: { path: 'projects/lantern_golem.bbmodel' } } },
+      // Paint directly onto named cube 'visor' & embed back + request inline MCP image return!
+      {
+        jsonrpc: '2.0', id: 4, method: 'tools/call',
+        params: {
+          name: 'bedrock_paint_texture',
+          arguments: {
+            path: 'projects/lantern_golem.bbmodel',
+            ops: [{ type: 'draw_pattern', cube: 'visor', face: 'north', rows: ['FFFFFF', 'FCCCCF'], palette: { F: '#ffe066', C: '#22d3ee' }, overwrite: true }],
+            embed_into_path: 'projects/lantern_golem.bbmodel',
+            return_image: true,
+          },
+        },
+      },
+      // Edit geometry, add animation & controller directly inside the .bbmodel
+      {
+        jsonrpc: '2.0', id: 5, method: 'tools/call',
+        params: {
+          name: 'bedrock_edit',
+          arguments: {
+            path: 'projects/lantern_golem.bbmodel',
+            ops: [
+              { type: 'add_shape', shape: 'arch', name: 'halo', bone: 'body', center: [0, 17, 0], radius: 5, segments: 5 },
+              { type: 'pack_uv', mode: 'box_uv' },
+            ],
+            output_path: 'projects/lantern_golem.bbmodel',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0', id: 6, method: 'tools/call',
+        params: {
+          name: 'bedrock_animate_edit',
+          arguments: {
+            path: 'projects/lantern_golem.bbmodel',
+            ops: [
+              { type: 'add_animation', name: 'animation.lantern_golem.wave', loop: 'loop', length: 1 },
+              { type: 'add_keyframe', animation: 'animation.lantern_golem.wave', bone: 'arm_L', channel: 'rotation', time: 0, value: [0, 0, 0] },
+              { type: 'add_keyframe', animation: 'animation.lantern_golem.wave', bone: 'arm_L', channel: 'rotation', time: 0.5, value: [-60, 0, -25] },
+              { type: 'add_keyframe', animation: 'animation.lantern_golem.wave', bone: 'arm_L', channel: 'rotation', time: 1, value: [0, 0, 0] },
+            ],
+            output_path: 'projects/lantern_golem.bbmodel',
+          },
+        },
+      },
+      {
+        jsonrpc: '2.0', id: 7, method: 'tools/call',
+        params: {
+          name: 'bedrock_controller_edit',
+          arguments: {
+            path: 'projects/lantern_golem.bbmodel',
+            ops: [
+              { type: 'add_animation_controller', name: 'controller.animation.lantern_golem', initial_state: 'idle' },
+              { type: 'add_controller_state', controller: 'controller.animation.lantern_golem', state: 'idle', animations: ['wave'] },
+            ],
+            output_path: 'projects/lantern_golem.bbmodel',
+          },
+        },
+      },
+      // Render turnaround & animation strip purely from .bbmodel (auto-embedded texture + animation) + inline image!
+      {
+        jsonrpc: '2.0', id: 8, method: 'tools/call',
+        params: {
+          name: 'bedrock_render_sheet',
+          arguments: { path: 'projects/lantern_golem.bbmodel', views: ['iso', 'front', 'right', 'back'], cell_width: 96, cell_height: 96, output_path: 'previews/sheet.png', return_image: true },
+        },
+      },
+      // Export full multi-file Bedrock pack!
+      {
+        jsonrpc: '2.0', id: 9, method: 'tools/call',
+        params: { name: 'bedrock_export_pack', arguments: { path: 'projects/lantern_golem.bbmodel', out_dir: 'packs/lantern_golem', show_locators: true } },
+      },
+      // Workspace CRUD + jail test
+      { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'bedrock_list_files', arguments: {} } },
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'bedrock_read_file', arguments: { path: 'packs/lantern_golem/textures/lantern_golem.png' } } },
+      { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'bedrock_write_file', arguments: { path: 'notes/custom.mtl', text: '# custom\n' } } },
+      { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'bedrock_delete_file', arguments: { path: 'notes/custom.mtl' } } },
+      { jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'bedrock_read_file', arguments: { path: '../outside.json' } } },
+    ]);
+
+    const byId = Object.fromEntries(responses.map((r) => [r.id, r]));
+    assert.equal(byId[1].result.tools.length, 23);
+
+    const info = JSON.parse(byId[3].result.content[0].text);
+    assert.equal(info.has_embedded_texture, true);
+    assert.ok(info.cube_names.includes('visor'), 'cube names must survive .bbmodel reload');
+    assert.ok(info.cube_names.includes('arm_R_seg'), 'mirrored cube names must survive .bbmodel reload');
+
+    // Inline MCP image block on paint & render-sheet
+    assert.equal(byId[4].result.content[1].type, 'image');
+    assert.equal(byId[4].result.content[1].mimeType, 'image/png');
+    assert.equal(byId[8].result.content[1].type, 'image');
+    assert.equal(decodePNG(Buffer.from(byId[8].result.content[1].data, 'base64')).width, 192);
+
+    const pack = JSON.parse(byId[9].result.content[0].text);
+    const packPaths = pack.files.map((f) => f.path);
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.bbmodel')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.geo.json')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.png')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.animation.json')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.animation_controller.json')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.gltf')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.obj')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem.mtl')));
+    assert.ok(packPaths.some((p) => p.endsWith('lantern_golem_turnaround.png')));
+
+    const listed = JSON.parse(byId[10].result.content[0].text).files.map((f) => f.path);
+    assert.ok(listed.includes('projects/lantern_golem.bbmodel'));
+    assert.equal(byId[11].result.content[1].type, 'image'); // reading PNG returns image block too
+    assert.equal(JSON.parse(byId[13].result.content[0].text).deleted, 'notes/custom.mtl');
+    assert.equal(byId[14].result.isError, true); // path escape strictly rejected
+
+    // 2. Verify HTTP workspace API supports PNG read/write, export-pack, and DELETE inside jailed workspace
+    const srv = createBedrockServer({ host: '127.0.0.1', port: 0, workspace: ws });
+    const addr = await srv.listen();
+    const req = (path, opts = {}) => new Promise((res, rej) => {
+      const r = http.request({ host: '127.0.0.1', port: addr.port, path, method: opts.method || 'GET', headers: opts.headers || {} }, (resp) => {
+        const chunks = [];
+        resp.on('data', (c) => chunks.push(c));
+        resp.on('end', () => res({ status: resp.statusCode, headers: resp.headers, body: Buffer.concat(chunks) }));
+      });
+      r.on('error', rej);
+      if (opts.body) r.write(opts.body);
+      r.end();
+    });
+    try {
+      const pngRead = await req('/api/files/read?path=packs/lantern_golem/textures/lantern_golem.png');
+      assert.equal(pngRead.status, 200);
+      const pngB64 = JSON.parse(pngRead.body.toString('utf8')).base64;
+
+      const pngWrite = await req('/api/files/write', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ path: 'copies/tex_copy.png', base64: pngB64 }),
+      });
+      assert.equal(pngWrite.status, 200);
+
+      const pngDel = await req('/api/files?path=copies/tex_copy.png', { method: 'DELETE' });
+      assert.equal(pngDel.status, 200);
+
+      const bbRead = await req('/api/files/read?path=projects/lantern_golem.bbmodel');
+      assert.equal(bbRead.status, 200);
+      const bbRaw = JSON.parse(bbRead.body.toString('utf8')).raw;
+      const exp = await req('/api/export-pack', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ model: bbRaw, out_dir: 'http_pack', include_turnaround: false }),
+      });
+      assert.equal(exp.status, 200);
+      assert.ok(JSON.parse(exp.body.toString('utf8')).files.length >= 6);
+    } finally {
+      await srv.close();
+    }
+
+    // 3. Verify CLI export-pack reads .bbmodel directly
+    const cliPack = execFileSync(process.execPath, [CLI, 'export-pack', join(ws, 'projects/lantern_golem.bbmodel'), '--out-dir', join(ws, 'cli_pack')], { encoding: 'utf8' });
+    assert.ok(JSON.parse(cliPack).files.length >= 9);
+  } finally {
+    rmSync(ws, { recursive: true, force: true });
+  }
+});
+
+test('Upstream Blockbench Bedrock Entity parity: loose locator bb_main wrapper and rotation_global [0,0,0.01] quirk', () => {
+  const proj = createPresetProject('empty', 'loose_loc_test');
+  proj.bones = []; // no bones at all
+  applyProjectOp(proj, { type: 'add_locator', name: 'world_anchor', bone: null, position: [1, 2, 3] });
+  const compiled = compileBedrockGeometry(proj);
+  const bbMain = compiled['minecraft:geometry'][0].bones.find((b) => b.name === 'bb_main');
+  assert.ok(bbMain, 'loose locator without loose cubes must synthesize bb_main bone');
+  assert.deepEqual(bbMain.locators.world_anchor, [-1, 2, 3]);
+
+  const anims = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.test.global': {
+        loop: true,
+        bones: {
+          head: { relative_to: { rotation: 'entity' }, rotation: [0, 0, 0] },
+        },
+      },
+    },
+  });
+  const outAnim = compileBedrockAnimations(anims);
+  assert.deepEqual(outAnim.animations['animation.test.global'].bones.head.relative_to, { rotation: 'entity' });
+  assert.deepEqual(outAnim.animations['animation.test.global'].bones.head.rotation, [0, 0, 0.01]);
+});

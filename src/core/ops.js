@@ -1,0 +1,867 @@
+/**
+ * High-level headless modeling operations, preset generators, model diffing,
+ * auto-format detection/parsing, and bounded Undo/Redo session history.
+ */
+
+import {
+  DISPLAY_SLOTS,
+  FACE_NAMES,
+  cloneProject,
+  createBone,
+  createBoundingBox,
+  createCube,
+  createDefaultFaces,
+  createLocator,
+  createNullObject,
+  createProject,
+  createTextureMesh,
+  getCubeSize,
+} from './model.js';
+import { isModernBedrockGeo, parseBedrockGeometry, compileBedrockGeometry } from './codecs/bedrock.js';
+import { isLegacyBedrockGeo, parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from './codecs/bedrock-old.js';
+import { isBedrockAnimation, parseBedrockAnimations, compileBedrockAnimations } from './codecs/animation.js';
+import { isBedrockAnimationController, parseAnimationControllers, compileAnimationControllers } from './codecs/animation-controller.js';
+import { isVoxelShape, parseVoxelShape } from './codecs/voxel-shape.js';
+import { isBBModel, parseBBModel, compileBBModel, extractEmbeddedTexturePNG, attachEmbeddedTexturePNG } from './codecs/bbmodel.js';
+import { decodePNG } from './png.js';
+import { exportGLTF, exportOBJ, exportSTL, generateMTL } from './codecs/exporters.js';
+import { renderContactSheetPNG } from './renderer.js';
+import { packUVAtlas } from './uv.js';
+import { applyShapeBuilder } from './shapes.js';
+
+/**
+ * Auto-detect and parse any supported Bedrock JSON file into a normalized Project.
+ */
+export function parseAnyBedrockJSON(json, opts = {}) {
+  if (isModernBedrockGeo(json)) return parseBedrockGeometry(json, opts);
+  if (isLegacyBedrockGeo(json)) return parseLegacyBedrockGeometry(json, opts);
+  if (isVoxelShape(json)) return parseVoxelShape(json);
+  if (isBBModel(json)) return parseBBModel(json);
+  if (isBedrockAnimation(json)) {
+    const p = createProject({ identifier: opts.identifier || 'animations' });
+    p.animations = parseBedrockAnimations(json);
+    return p;
+  }
+  if (isBedrockAnimationController(json)) {
+    const p = createProject({ identifier: opts.identifier || 'animation_controllers' });
+    p.animation_controllers = parseAnimationControllers(json);
+    return p;
+  }
+  throw new Error('Unrecognized Bedrock JSON format. Expected minecraft:geometry, legacy geometry.*, minecraft:voxel_shape, Bedrock .bbmodel, animations, or animation_controllers.');
+}
+
+/**
+ * Generate clean starter Bedrock templates (`empty`, `humanoid`, `block`, `crate`, `sword`).
+ */
+export function createPresetProject(preset = 'humanoid', identifier = null) {
+  if (preset === 'empty') {
+    const p = createProject({
+      format: 'bedrock',
+      identifier: identifier || 'custom_model',
+      texture_width: 64,
+      texture_height: 64,
+      box_uv: true,
+    });
+    p.bones.push(createBone({ name: 'root', origin: [0, 0, 0] }));
+    return p;
+  }
+
+  if (preset === 'sword') {
+    const p = createProject({
+      format: 'bedrock',
+      identifier: identifier || 'custom_sword',
+      texture_width: 32,
+      texture_height: 32,
+      box_uv: true,
+      is_attachable: true,
+    });
+    p.bones.push(
+      createBone({ name: 'root', origin: [0, 0, 0] }),
+      createBone({ name: 'handle', parent: 'root', origin: [0, 4, 0] }),
+      createBone({ name: 'guard', parent: 'handle', origin: [0, 8, 0] }),
+      createBone({ name: 'blade', parent: 'guard', origin: [0, 9, 0] }),
+    );
+    p.cubes.push(
+      createCube({ name: 'pommel', bone: 'handle', from: [-1.5, 0, -1.5], to: [1.5, 2, 1.5], box_uv: true }),
+      createCube({ name: 'grip', bone: 'handle', from: [-1, 2, -1], to: [1, 8, 1], box_uv: true }),
+      createCube({ name: 'crossguard', bone: 'guard', from: [-5, 8, -1.5], to: [5, 10, 1.5], box_uv: true }),
+      createCube({ name: 'blade_base', bone: 'blade', from: [-2, 10, -0.5], to: [2, 22, 0.5], box_uv: true }),
+      createCube({ name: 'blade_tip', bone: 'blade', from: [-1, 22, -0.5], to: [1, 25, 0.5], box_uv: true }),
+    );
+    p.locators.push(createLocator({ name: 'tip', bone: 'blade', position: [0, 25, 0] }));
+    packUVAtlas(p, { mode: 'box_uv', padding: 0 });
+    return p;
+  }
+
+  if (preset === 'block') {
+    const p = createProject({
+      format: 'bedrock_block',
+      identifier: identifier || 'custom_block',
+      texture_width: 16,
+      texture_height: 16,
+      box_uv: false,
+    });
+    p.bones.push(createBone({ name: 'block', origin: [0, 0, 0] }));
+    p.cubes.push(createCube({
+      name: 'base',
+      bone: 'block',
+      from: [-8, 0, -8],
+      to: [8, 12, 8],
+      box_uv: false,
+    }));
+    p.cubes.push(createCube({
+      name: 'cap',
+      bone: 'block',
+      from: [-6, 12, -6],
+      to: [6, 16, 6],
+      box_uv: false,
+    }));
+    packUVAtlas(p, { mode: 'per_face', padding: 0 });
+    return p;
+  }
+
+  if (preset === 'crate') {
+    const p = createProject({
+      format: 'bedrock',
+      identifier: identifier || 'wooden_crate',
+      texture_width: 64,
+      texture_height: 64,
+      box_uv: true,
+    });
+    p.bones.push(createBone({ name: 'root', origin: [0, 0, 0] }));
+    p.cubes.push(createCube({ name: 'body', bone: 'root', from: [-6, 0, -6], to: [6, 12, 6], box_uv: true }));
+    p.cubes.push(createCube({ name: 'lid', bone: 'root', from: [-7, 12, -7], to: [7, 14, 7], box_uv: true }));
+    packUVAtlas(p, { mode: 'box_uv', padding: 0 });
+    return p;
+  }
+
+  // Default: articulated humanoid entity rig
+  const p = createProject({
+    format: 'bedrock',
+    identifier: identifier || 'humanoid',
+    texture_width: 64,
+    texture_height: 64,
+    box_uv: true,
+  });
+  p.bones.push(
+    createBone({ name: 'root', origin: [0, 0, 0] }),
+    createBone({ name: 'waist', parent: 'root', origin: [0, 12, 0] }),
+    createBone({ name: 'body', parent: 'waist', origin: [0, 24, 0] }),
+    createBone({ name: 'head', parent: 'body', origin: [0, 24, 0] }),
+    createBone({ name: 'rightArm', parent: 'body', origin: [-5, 22, 0] }),
+    createBone({ name: 'leftArm', parent: 'body', origin: [5, 22, 0] }),
+    createBone({ name: 'rightLeg', parent: 'root', origin: [-1.9, 12, 0] }),
+    createBone({ name: 'leftLeg', parent: 'root', origin: [1.9, 12, 0] }),
+  );
+  p.cubes.push(
+    createCube({ name: 'head_cube', bone: 'head', from: [-4, 24, -4], to: [4, 32, 4], box_uv: true }),
+    createCube({ name: 'torso', bone: 'body', from: [-4, 12, -2], to: [4, 24, 2], box_uv: true }),
+    createCube({ name: 'right_arm', bone: 'rightArm', from: [-8, 12, -2], to: [-4, 24, 2], box_uv: true }),
+    createCube({ name: 'left_arm', bone: 'leftArm', from: [4, 12, -2], to: [8, 24, 2], box_uv: true, mirror_uv: true }),
+    createCube({ name: 'right_leg', bone: 'rightLeg', from: [-3.9, 0, -2], to: [0.1, 12, 2], box_uv: true }),
+    createCube({ name: 'left_leg', bone: 'leftLeg', from: [-0.1, 0, -2], to: [3.9, 12, 2], box_uv: true, mirror_uv: true }),
+  );
+  p.locators.push(
+    createLocator({ name: 'lead', bone: 'head', position: [0, 24, 0] }),
+    createLocator({ name: 'hand_right', bone: 'rightArm', position: [-6, 12, 0] }),
+  );
+  packUVAtlas(p, { mode: 'box_uv', padding: 0 });
+  return p;
+}
+
+function collectBoneSubtree(project, rootName) {
+  const result = [];
+  const queue = [rootName];
+  const seen = new Set();
+  while (queue.length > 0) {
+    const cur = queue.shift();
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    const b = project.bones.find((x) => x.name === cur);
+    if (!b) continue;
+    result.push(b);
+    for (const child of project.bones) {
+      if (child.parent === cur) queue.push(child.name);
+    }
+  }
+  return result;
+}
+
+function deriveMirroredName(orig, rootName, newRootName) {
+  if (orig === rootName) return newRootName;
+  if (orig.startsWith('left_') || orig.startsWith('left')) {
+    const swapped = orig.replace(/^left/, 'right');
+    if (swapped !== orig) return swapped;
+  }
+  if (orig.startsWith('right_') || orig.startsWith('right')) {
+    const swapped = orig.replace(/^right/, 'left');
+    if (swapped !== orig) return swapped;
+  }
+  if (orig.includes('_L')) return orig.replace('_L', '_R');
+  if (orig.includes('_R')) return orig.replace('_R', '_L');
+  return `${orig}_mirrored`;
+}
+
+function ensureUniqueName(base, used) {
+  if (!used.has(base)) return base;
+  let i = 2;
+  while (used.has(`${base}_${i}`)) i++;
+  return `${base}_${i}`;
+}
+
+/**
+ * Recursively duplicate a bone subtree (with optional X-axis mirror).
+ */
+export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
+  const mirrorX = Boolean(opts.mirror);
+  const subtree = collectBoneSubtree(project, boneName);
+  if (subtree.length === 0) throw new Error(`Bone '${boneName}' not found`);
+  const targetRoot = newName || (mirrorX ? deriveMirroredName(boneName, boneName, `${boneName}_mirrored`) : `${boneName}_copy`);
+  if (project.bones.some((b) => b.name === targetRoot)) {
+    throw new Error(`Target bone '${targetRoot}' already exists`);
+  }
+
+  const usedBones = new Set(project.bones.map((b) => b.name));
+  const usedCubes = new Set(project.cubes.map((c) => c.name));
+  const usedLocs = new Set(project.locators.map((l) => l.name));
+  const boneNameMap = new Map();
+  for (const sb of subtree) {
+    const mapped = sb.name === boneName
+      ? targetRoot
+      : ensureUniqueName(mirrorX ? deriveMirroredName(sb.name, boneName, targetRoot) : `${sb.name}_copy`, usedBones);
+    usedBones.add(mapped);
+    boneNameMap.set(sb.name, mapped);
+  }
+
+  const createdBones = [];
+  const createdCubes = [];
+  const createdLocators = [];
+
+  for (const sb of subtree) {
+    const mappedParent = sb.name === boneName
+      ? (opts.parent !== undefined ? opts.parent : sb.parent)
+      : (boneNameMap.get(sb.parent) || sb.parent);
+    const nb = createBone({
+      name: boneNameMap.get(sb.name),
+      parent: mappedParent,
+      origin: mirrorX ? [-sb.origin[0], sb.origin[1], sb.origin[2]] : [...sb.origin],
+      rotation: mirrorX ? [sb.rotation[0], -sb.rotation[1], -sb.rotation[2]] : [...sb.rotation],
+      binding: sb.binding,
+      material: sb.material,
+      mirror_uv: mirrorX ? !sb.mirror_uv : sb.mirror_uv,
+      reset: sb.reset,
+      inflate: sb.inflate,
+    });
+    project.bones.push(nb);
+    createdBones.push(nb);
+
+    for (const c of project.cubes.filter((x) => x.bone === sb.name)) {
+      const cName = ensureUniqueName(
+        mirrorX ? deriveMirroredName(c.name, boneName, targetRoot) : `${c.name}_copy`,
+        usedCubes,
+      );
+      usedCubes.add(cName);
+      const nc = createCube({
+        name: cName,
+        bone: nb.name,
+        from: mirrorX ? [-c.to[0], c.from[1], c.from[2]] : [...c.from],
+        to: mirrorX ? [-c.from[0], c.to[1], c.to[2]] : [...c.to],
+        origin: mirrorX ? [-c.origin[0], c.origin[1], c.origin[2]] : [...c.origin],
+        rotation: mirrorX ? [c.rotation[0], -c.rotation[1], -c.rotation[2]] : [...c.rotation],
+        inflate: c.inflate,
+        box_uv: c.box_uv,
+        uv_offset: [...(c.uv_offset || [0, 0])],
+        mirror_uv: mirrorX ? !c.mirror_uv : c.mirror_uv,
+        faces: structuredClone(c.faces),
+      });
+      project.cubes.push(nc);
+      createdCubes.push(nc);
+    }
+
+    for (const l of project.locators.filter((x) => x.bone === sb.name)) {
+      const lName = ensureUniqueName(
+        mirrorX ? deriveMirroredName(l.name, boneName, targetRoot) : `${l.name}_copy`,
+        usedLocs,
+      );
+      usedLocs.add(lName);
+      const nl = createLocator({
+        name: lName,
+        bone: nb.name,
+        position: mirrorX ? [-l.position[0], l.position[1], l.position[2]] : [...l.position],
+        rotation: mirrorX ? [l.rotation[0], -l.rotation[1], -l.rotation[2]] : [...l.rotation],
+        ignore_inherited_scale: l.ignore_inherited_scale,
+      });
+      project.locators.push(nl);
+      createdLocators.push(nl);
+    }
+  }
+
+  return {
+    bone: createdBones[0],
+    bones_created: createdBones.length,
+    cubes_created: createdCubes.length,
+    locators_created: createdLocators.length,
+    bone_map: Object.fromEntries(boneNameMap),
+  };
+}
+
+/**
+ * Mirror all bones/cubes/locators in a bone subtree recursively across the X=0 plane.
+ */
+export function mirrorBoneAcrossX(project, boneName, newName) {
+  return duplicateBoneSubtree(project, boneName, newName, { mirror: true });
+}
+
+function ensureAnimation(project, animName) {
+  if (!project.animations) project.animations = [];
+  let anim = project.animations.find((a) => a.name === animName);
+  if (!anim) {
+    anim = {
+      name: animName,
+      loop: 'loop',
+      length: 0,
+      override: false,
+      start_delay: null,
+      loop_delay: null,
+      anim_time_update: null,
+      blend_weight: null,
+      bones: {},
+      sound_effects: {},
+      particle_effects: {},
+      timeline: {},
+    };
+    project.animations.push(anim);
+  }
+  return anim;
+}
+
+function normVec3Anim(val, fallback = 0) {
+  if (Array.isArray(val)) return [val[0] ?? fallback, val[1] ?? fallback, val[2] ?? fallback];
+  if (typeof val === 'number' || typeof val === 'string') return [val, val, val];
+  return [fallback, fallback, fallback];
+}
+
+/**
+ * Apply a declarative mutation operation to a Project (geometry, shapes, UVs, display,
+ * transforms, animations, and animation controllers).
+ */
+export function applyProjectOp(project, op) {
+  if (!op || typeof op !== 'object') throw new Error('Operation must be an object');
+  switch (op.type) {
+    case 'add_bone': {
+      if (!op.name) throw new Error('add_bone requires `name`');
+      if (project.bones.some((b) => b.name.toLowerCase() === String(op.name).toLowerCase())) {
+        throw new Error(`Bone '${op.name}' already exists`);
+      }
+      const bone = createBone(op);
+      project.bones.push(bone);
+      return bone;
+    }
+    case 'update_bone': {
+      const bone = project.bones.find((b) => b.name === (op.target || op.name));
+      if (!bone) throw new Error(`Bone '${op.target || op.name}' not found`);
+      const oldName = bone.name;
+      if (op.new_name && op.new_name !== oldName) {
+        if (project.bones.some((b) => b.name.toLowerCase() === String(op.new_name).toLowerCase())) {
+          throw new Error(`Bone '${op.new_name}' already exists`);
+        }
+        bone.name = String(op.new_name);
+        for (const c of project.cubes) if (c.bone === oldName) c.bone = bone.name;
+        for (const l of project.locators) if (l.bone === oldName) l.bone = bone.name;
+        for (const n of project.null_objects) if (n.bone === oldName) n.bone = bone.name;
+        for (const t of project.texture_meshes) if (t.bone === oldName) t.bone = bone.name;
+        for (const b of project.bones) if (b.parent === oldName) b.parent = bone.name;
+      }
+      if (op.parent !== undefined) bone.parent = op.parent;
+      if (op.origin) bone.origin = op.origin.map(Number);
+      if (op.rotation) bone.rotation = op.rotation.map(Number);
+      if (op.binding !== undefined) bone.binding = op.binding;
+      if (op.material !== undefined) bone.material = op.material;
+      if (op.mirror_uv !== undefined) bone.mirror_uv = Boolean(op.mirror_uv);
+      if (op.reset !== undefined) bone.reset = Boolean(op.reset);
+      if (op.inflate !== undefined) bone.inflate = Number(op.inflate);
+      return bone;
+    }
+    case 'remove_bone': {
+      const idx = project.bones.findIndex((b) => b.name === op.name);
+      if (idx === -1) throw new Error(`Bone '${op.name}' not found`);
+      if (op.cascade !== false) {
+        const sub = new Set(collectBoneSubtree(project, op.name).map((b) => b.name));
+        project.bones = project.bones.filter((b) => !sub.has(b.name));
+        project.cubes = project.cubes.filter((c) => !sub.has(c.bone));
+        project.locators = project.locators.filter((l) => !sub.has(l.bone));
+        project.null_objects = project.null_objects.filter((n) => !sub.has(n.bone));
+        project.texture_meshes = project.texture_meshes.filter((t) => !sub.has(t.bone));
+        return { removed: [...sub] };
+      }
+      project.bones.splice(idx, 1);
+      for (const b of project.bones) if (b.parent === op.name) b.parent = null;
+      return { removed: op.name };
+    }
+    case 'duplicate_bone':
+      return duplicateBoneSubtree(project, op.bone || op.name, op.new_name, { mirror: false, parent: op.parent });
+    case 'mirror_bone':
+      return mirrorBoneAcrossX(project, op.bone || op.name, op.new_name);
+    case 'add_cube': {
+      const cube = createCube(op);
+      project.cubes.push(cube);
+      return cube;
+    }
+    case 'add_shape': {
+      const added = applyShapeBuilder(project, op);
+      return { shape: op.shape, cubes_added: added.length, names: added.map((c) => c.name) };
+    }
+    case 'duplicate_cube': {
+      const src = project.cubes.find((c) => c.name === (op.target || op.name) || c.uuid === op.uuid);
+      if (!src) throw new Error(`Cube '${op.target || op.name || op.uuid}' not found`);
+      const used = new Set(project.cubes.map((c) => c.name));
+      const offset = Array.isArray(op.offset) ? op.offset.map(Number) : [0, 0, 0];
+      const dup = createCube({
+        name: ensureUniqueName(op.new_name || `${src.name}_copy`, used),
+        bone: op.bone !== undefined ? op.bone : src.bone,
+        from: [src.from[0] + offset[0], src.from[1] + offset[1], src.from[2] + offset[2]],
+        to: [src.to[0] + offset[0], src.to[1] + offset[1], src.to[2] + offset[2]],
+        origin: [src.origin[0] + offset[0], src.origin[1] + offset[1], src.origin[2] + offset[2]],
+        rotation: op.rotation ? op.rotation.map(Number) : [...src.rotation],
+        inflate: op.inflate !== undefined ? Number(op.inflate) : src.inflate,
+        box_uv: src.box_uv,
+        uv_offset: [...(src.uv_offset || [0, 0])],
+        mirror_uv: op.mirror_uv !== undefined ? Boolean(op.mirror_uv) : src.mirror_uv,
+        faces: structuredClone(src.faces),
+      });
+      project.cubes.push(dup);
+      return dup;
+    }
+    case 'update_cube': {
+      const cube = project.cubes.find((c) => c.name === op.target || c.name === op.name || c.uuid === op.uuid);
+      if (!cube) throw new Error(`Cube '${op.target || op.name || op.uuid}' not found`);
+      if (op.from) cube.from = op.from.map(Number);
+      if (op.to) cube.to = op.to.map(Number);
+      if (op.origin) cube.origin = op.origin.map(Number);
+      if (op.rotation) cube.rotation = op.rotation.map(Number);
+      if (op.inflate !== undefined) cube.inflate = Number(op.inflate);
+      if (op.uv_offset) cube.uv_offset = op.uv_offset.map(Number);
+      if (op.mirror_uv !== undefined) cube.mirror_uv = Boolean(op.mirror_uv);
+      if (op.bone !== undefined) cube.bone = op.bone;
+      if (op.new_name) cube.name = String(op.new_name);
+      else if (op.target && op.name) cube.name = String(op.name);
+      if (op.box_uv !== undefined) cube.box_uv = Boolean(op.box_uv);
+      if (op.export !== undefined) cube.export = Boolean(op.export);
+      return cube;
+    }
+    case 'remove_cube': {
+      const idx = project.cubes.findIndex((c) => c.name === op.name || c.uuid === op.uuid);
+      if (idx === -1) throw new Error(`Cube '${op.name || op.uuid}' not found`);
+      const [removed] = project.cubes.splice(idx, 1);
+      return { removed: removed.name };
+    }
+    case 'set_cube_uv_mode': {
+      const targets = (op.cube === 'all' || op.cube === '*')
+        ? project.cubes
+        : project.cubes.filter((c) => c.name === op.cube || c.bone === op.cube);
+      if (targets.length === 0) throw new Error(`No cubes matched '${op.cube}'`);
+      for (const cube of targets) {
+        cube.box_uv = Boolean(op.box_uv);
+        if (!cube.box_uv && (!cube.faces || Object.keys(cube.faces).length === 0)) {
+          cube.faces = createDefaultFaces(getCubeSize(cube, false));
+        }
+      }
+      return { updated: targets.length, box_uv: Boolean(op.box_uv) };
+    }
+    case 'set_face_uv': {
+      const cube = project.cubes.find((c) => c.name === (op.cube || op.target));
+      if (!cube) throw new Error(`Cube '${op.cube || op.target}' not found`);
+      const faces = op.face === 'all' ? FACE_NAMES : [op.face];
+      cube.box_uv = false;
+      if (!cube.faces) cube.faces = createDefaultFaces(getCubeSize(cube, false));
+      for (const fn of faces) {
+        if (!FACE_NAMES.includes(fn)) throw new Error(`Invalid face '${fn}'`);
+        if (!cube.faces[fn]) cube.faces[fn] = createDefaultFaces(getCubeSize(cube, false))[fn];
+        const f = cube.faces[fn];
+        if (Array.isArray(op.uv)) f.uv = [Number(op.uv[0]), Number(op.uv[1])];
+        if (Array.isArray(op.uv_size)) f.uv_size = [Number(op.uv_size[0]), Number(op.uv_size[1])];
+        if (op.rotation !== undefined) {
+          const rot = Number(op.rotation);
+          if (rot % 90 !== 0) throw new Error(`uv_rotation must be a multiple of 90 (got ${rot})`);
+          f.rotation = ((rot % 360) + 360) % 360;
+        }
+        if (op.material_instance !== undefined) f.material_instance = op.material_instance;
+        if (op.enabled !== undefined) f.enabled = Boolean(op.enabled);
+      }
+      return { cube: cube.name, faces };
+    }
+    case 'transform_model': {
+      const scale = Number(op.scale ?? 1);
+      const translate = Array.isArray(op.translate) ? op.translate.map(Number) : [0, 0, 0];
+      const mapPt = (p) => [
+        p[0] * scale + translate[0],
+        p[1] * scale + translate[1],
+        p[2] * scale + translate[2],
+      ];
+      for (const b of project.bones) {
+        b.origin = mapPt(b.origin);
+        if (b.inflate) b.inflate *= scale;
+      }
+      for (const c of project.cubes) {
+        const nf = mapPt(c.from);
+        const nt = mapPt(c.to);
+        c.from = [Math.min(nf[0], nt[0]), Math.min(nf[1], nt[1]), Math.min(nf[2], nt[2])];
+        c.to = [Math.max(nf[0], nt[0]), Math.max(nf[1], nt[1]), Math.max(nf[2], nt[2])];
+        c.origin = mapPt(c.origin);
+        if (c.inflate) c.inflate *= scale;
+      }
+      for (const l of project.locators) l.position = mapPt(l.position);
+      for (const n of project.null_objects) n.position = mapPt(n.position);
+      return { scaled: scale, translated: translate };
+    }
+    case 'add_locator': {
+      const loc = createLocator(op);
+      project.locators.push(loc);
+      return loc;
+    }
+    case 'update_locator': {
+      const loc = project.locators.find((l) => l.name === (op.target || op.name));
+      if (!loc) throw new Error(`Locator '${op.target || op.name}' not found`);
+      if (op.new_name) loc.name = String(op.new_name);
+      if (op.bone !== undefined) loc.bone = op.bone;
+      if (op.position) loc.position = op.position.map(Number);
+      if (op.rotation) loc.rotation = op.rotation.map(Number);
+      if (op.ignore_inherited_scale !== undefined) loc.ignore_inherited_scale = Boolean(op.ignore_inherited_scale);
+      return loc;
+    }
+    case 'remove_locator': {
+      const idx = project.locators.findIndex((l) => l.name === op.name);
+      if (idx === -1) throw new Error(`Locator '${op.name}' not found`);
+      project.locators.splice(idx, 1);
+      return { removed: op.name };
+    }
+    case 'add_null': {
+      const nul = createNullObject(op);
+      project.null_objects.push(nul);
+      return nul;
+    }
+    case 'remove_null': {
+      const idx = project.null_objects.findIndex((n) => n.name === op.name);
+      if (idx === -1) throw new Error(`Null object '${op.name}' not found`);
+      project.null_objects.splice(idx, 1);
+      return { removed: op.name };
+    }
+    case 'add_texture_mesh': {
+      const tm = createTextureMesh(op);
+      project.texture_meshes.push(tm);
+      return tm;
+    }
+    case 'remove_texture_mesh': {
+      const idx = project.texture_meshes.findIndex((t) => t.name === op.name || t.texture_name === (op.texture_name || op.texture));
+      if (idx === -1) throw new Error(`Texture mesh '${op.name || op.texture_name || op.texture}' not found`);
+      const [rem] = project.texture_meshes.splice(idx, 1);
+      return { removed: rem.name || rem.texture_name };
+    }
+    case 'add_bounding_box': {
+      const bb = createBoundingBox(op);
+      project.bounding_boxes.push(bb);
+      return bb;
+    }
+    case 'remove_bounding_box': {
+      const idx = project.bounding_boxes.findIndex((b) => b.name === op.name);
+      if (idx === -1) throw new Error(`Bounding box '${op.name}' not found`);
+      project.bounding_boxes.splice(idx, 1);
+      return { removed: op.name };
+    }
+    case 'set_display_transform': {
+      if (!DISPLAY_SLOTS.includes(op.slot)) {
+        throw new Error(`Invalid display slot '${op.slot}'. Valid: ${DISPLAY_SLOTS.join(', ')}`);
+      }
+      project.display_transforms[op.slot] = {
+        translation: Array.isArray(op.translation) ? op.translation.map(Number) : [0, 0, 0],
+        rotation: Array.isArray(op.rotation) ? op.rotation.map(Number) : [0, 0, 0],
+        scale: Array.isArray(op.scale) ? op.scale.map(Number) : [1, 1, 1],
+        ...(op.fit_to_frame !== undefined ? { fit_to_frame: Boolean(op.fit_to_frame) } : {}),
+      };
+      return project.display_transforms[op.slot];
+    }
+    case 'remove_display_transform': {
+      delete project.display_transforms[op.slot];
+      return { removed: op.slot };
+    }
+    case 'add_animation': {
+      const anim = ensureAnimation(project, op.name || 'animation.model.idle');
+      if (op.loop !== undefined) anim.loop = op.loop === true ? 'loop' : (op.loop === 'hold_on_last_frame' ? 'hold_on_last_frame' : (op.loop === 'loop' ? 'loop' : 'once'));
+      if (op.length !== undefined) anim.length = Number(op.length);
+      if (op.start_delay !== undefined) anim.start_delay = op.start_delay;
+      if (op.loop_delay !== undefined) anim.loop_delay = op.loop_delay;
+      if (op.anim_time_update !== undefined) anim.anim_time_update = op.anim_time_update;
+      if (op.blend_weight !== undefined) anim.blend_weight = op.blend_weight;
+      if (op.override_previous_animation !== undefined || op.override !== undefined) {
+        anim.override = Boolean(op.override_previous_animation ?? op.override);
+      }
+      return anim;
+    }
+    case 'remove_animation': {
+      const idx = (project.animations || []).findIndex((a) => a.name === op.name);
+      if (idx === -1) throw new Error(`Animation '${op.name}' not found`);
+      project.animations.splice(idx, 1);
+      return { removed: op.name };
+    }
+    case 'add_keyframe': {
+      const anim = ensureAnimation(project, op.animation || op.name);
+      const bone = op.bone;
+      const channel = op.channel || 'rotation';
+      if (!bone) throw new Error('add_keyframe requires `bone`');
+      if (!['rotation', 'position', 'scale'].includes(channel)) {
+        throw new Error(`Invalid animation channel '${channel}' (expected rotation|position|scale)`);
+      }
+      if (!anim.bones[bone]) anim.bones[bone] = { rotation_global: false, channels: {} };
+      if (!anim.bones[bone].channels) anim.bones[bone].channels = {};
+      if (!Array.isArray(anim.bones[bone].channels[channel])) anim.bones[bone].channels[channel] = [];
+      const arr = anim.bones[bone].channels[channel];
+      const time = Number(op.time ?? 0);
+      const def = channel === 'scale' ? 1 : 0;
+      const pre = normVec3Anim(op.pre ?? op.value, def);
+      const post = normVec3Anim(op.post ?? op.value ?? op.pre, def);
+      const kf = { time, pre, post, interpolation: op.interpolation || 'linear' };
+      const existing = arr.findIndex((k) => Math.abs(k.time - time) < 1e-6);
+      if (existing >= 0) arr[existing] = kf;
+      else arr.push(kf);
+      arr.sort((a, b) => a.time - b.time);
+      if (time > anim.length) anim.length = time;
+      return kf;
+    }
+    case 'remove_keyframe': {
+      const anim = (project.animations || []).find((a) => a.name === (op.animation || op.name));
+      if (!anim) throw new Error(`Animation '${op.animation || op.name}' not found`);
+      const chArr = anim.bones[op.bone]?.channels?.[op.channel || 'rotation'];
+      if (!Array.isArray(chArr)) return { removed: 0 };
+      const before = chArr.length;
+      anim.bones[op.bone].channels[op.channel || 'rotation'] = chArr.filter((k) => Math.abs(k.time - Number(op.time)) >= 1e-6);
+      return { removed: before - anim.bones[op.bone].channels[op.channel || 'rotation'].length };
+    }
+    case 'add_effect_keyframe': {
+      const anim = ensureAnimation(project, op.animation || op.name);
+      const time = Number(op.time ?? 0);
+      const tk = Number.isInteger(time) ? `${time}.0` : String(time);
+      if (op.effect_type === 'sound') {
+        if (!anim.sound_effects || Array.isArray(anim.sound_effects)) anim.sound_effects = {};
+        if (!anim.sound_effects[tk]) anim.sound_effects[tk] = [];
+        anim.sound_effects[tk].push({ effect: op.effect, ...(op.locator ? { locator: op.locator } : {}) });
+      } else if (op.effect_type === 'particle') {
+        if (!anim.particle_effects || Array.isArray(anim.particle_effects)) anim.particle_effects = {};
+        if (!anim.particle_effects[tk]) anim.particle_effects[tk] = [];
+        anim.particle_effects[tk].push({ effect: op.effect, ...(op.locator ? { locator: op.locator } : {}), ...(op.script ? { pre_effect_script: op.script } : {}) });
+      } else {
+        if (!anim.timeline) anim.timeline = {};
+        if (!anim.timeline[tk]) anim.timeline[tk] = [];
+        anim.timeline[tk].push(op.script || op.effect);
+      }
+      if (time > anim.length) anim.length = time;
+      return { added: op.effect_type || 'timeline', time };
+    }
+    case 'add_animation_controller': {
+      if (!project.animation_controllers) project.animation_controllers = [];
+      let ctrl = project.animation_controllers.find((c) => c.name === op.name);
+      if (!ctrl) {
+        ctrl = { name: op.name, initial_state: op.initial_state || 'default', states: [] };
+        project.animation_controllers.push(ctrl);
+      } else if (op.initial_state) {
+        ctrl.initial_state = op.initial_state;
+      }
+      return ctrl;
+    }
+    case 'add_controller_state': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      if (!Array.isArray(ctrl.states)) ctrl.states = [];
+      const entry = {
+        name: op.state,
+        animations: Array.isArray(op.animations) ? structuredClone(op.animations) : [],
+        transitions: Array.isArray(op.transitions) ? structuredClone(op.transitions) : [],
+        on_entry: Array.isArray(op.on_entry) ? structuredClone(op.on_entry) : [],
+        on_exit: Array.isArray(op.on_exit) ? structuredClone(op.on_exit) : [],
+        sound_effects: Array.isArray(op.sound_effects) ? structuredClone(op.sound_effects) : [],
+        particle_effects: Array.isArray(op.particle_effects) ? structuredClone(op.particle_effects) : [],
+        blend_transition: typeof op.blend_transition === 'number' ? op.blend_transition : null,
+      };
+      const idx = ctrl.states.findIndex((s) => s.name === op.state);
+      if (idx >= 0) ctrl.states[idx] = entry;
+      else ctrl.states.push(entry);
+      return entry;
+    }
+    case 'pack_uv':
+      return packUVAtlas(project, op);
+    case 'set_meta': {
+      if (op.identifier) project.identifier = String(op.identifier).replace(/^geometry\./, '');
+      if (op.texture_width) project.texture_width = Number(op.texture_width);
+      if (op.texture_height) project.texture_height = Number(op.texture_height);
+      if (op.format) project.format = op.format;
+      if (op.is_attachable !== undefined) project.is_attachable = Boolean(op.is_attachable);
+      if (op.visible_box) project.visible_box = op.visible_box.map(Number);
+      if (op.box_uv !== undefined) project.box_uv = Boolean(op.box_uv);
+      return { identifier: project.identifier, format: project.format };
+    }
+    default:
+      throw new Error(`Unknown operation type '${op.type}'`);
+  }
+}
+
+export function applyAnimationOp(animations, op) {
+  const tmp = createProject({ identifier: 'anim_container' });
+  tmp.animations = structuredClone(animations || []);
+  const res = applyProjectOp(tmp, op);
+  return { animations: tmp.animations, result: res };
+}
+
+export function applyControllerOp(controllers, op) {
+  const tmp = createProject({ identifier: 'ctrl_container' });
+  tmp.animation_controllers = structuredClone(controllers || []);
+  const res = applyProjectOp(tmp, op);
+  return { animation_controllers: tmp.animation_controllers, result: res };
+}
+
+export function serializeProjectForPath(project, filePath = '') {
+  if (typeof filePath === 'string' && filePath.toLowerCase().endsWith('.bbmodel')) {
+    return compileBBModel(project);
+  }
+  return compileBedrockGeometry(project);
+}
+
+/**
+ * Produce a complete multi-file Bedrock asset pack map { [relativePath]: string | Buffer }
+ * ready to be written into a jailed workspace directory.
+ */
+export function buildBedrockPackArtifacts(project, opts = {}) {
+  const id = String(opts.name || project.identifier || 'model').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const artifacts = {};
+  const texPng = opts.texturePng
+    ? (Buffer.isBuffer(opts.texturePng) ? opts.texturePng : Buffer.from(opts.texturePng))
+    : extractEmbeddedTexturePNG(project);
+
+  if (texPng) {
+    attachEmbeddedTexturePNG(project, texPng, `${id}.png`);
+  }
+
+  artifacts[`models/${id}.bbmodel`] = JSON.stringify(compileBBModel(project), null, 2) + '\n';
+  artifacts[`models/${id}.geo.json`] = JSON.stringify(compileBedrockGeometry(project), null, 2) + '\n';
+  if (texPng) {
+    artifacts[`textures/${id}.png`] = texPng;
+  }
+  if ((project.animations || []).length > 0) {
+    artifacts[`animations/${id}.animation.json`] = JSON.stringify(compileBedrockAnimations(project.animations), null, 2) + '\n';
+  }
+  if ((project.animation_controllers || []).length > 0) {
+    artifacts[`animation_controllers/${id}.animation_controller.json`] = JSON.stringify(compileAnimationControllers(project.animation_controllers), null, 2) + '\n';
+  }
+  if (opts.includeExports !== false) {
+    artifacts[`exports/${id}.gltf`] = JSON.stringify(exportGLTF(project, { texturePng: texPng }), null, 2) + '\n';
+    if (texPng) {
+      artifacts[`exports/${id}.obj`] = exportOBJ(project, { mtlName: `${id}.mtl` });
+      artifacts[`exports/${id}.mtl`] = generateMTL(`${project.identifier || id}_mat`, `../textures/${id}.png`);
+    } else {
+      artifacts[`exports/${id}.obj`] = exportOBJ(project);
+    }
+    artifacts[`exports/${id}.stl`] = exportSTL(project);
+  }
+  if (opts.includeTurnaround !== false) {
+    const sheet = renderContactSheetPNG(project, {
+      cellWidth: Number(opts.cellSize ?? 256),
+      cellHeight: Number(opts.cellSize ?? 256),
+      views: opts.views || ['iso', 'front', 'right', 'back'],
+      mode: texPng ? 'textured' : 'shaded',
+      texture: texPng ? decodePNG(texPng) : null,
+      showLocators: Boolean(opts.showLocators),
+    });
+    artifacts[`previews/${id}_turnaround.png`] = sheet.png;
+  }
+  return artifacts;
+}
+
+/**
+ * Deterministic structural diff between two Bedrock Projects.
+ */
+export function diffProjects(a, b) {
+  const boneA = new Set(a.bones.map((x) => x.name));
+  const boneB = new Set(b.bones.map((x) => x.name));
+  const addedBones = [...boneB].filter((n) => !boneA.has(n));
+  const removedBones = [...boneA].filter((n) => !boneB.has(n));
+
+  const modifiedBones = [];
+  for (const ba of a.bones) {
+    const bb = b.bones.find((x) => x.name === ba.name);
+    if (!bb) continue;
+    const changes = {};
+    for (const key of ['parent', 'origin', 'rotation', 'binding', 'mirror_uv', 'reset', 'material']) {
+      if (JSON.stringify(ba[key]) !== JSON.stringify(bb[key])) {
+        changes[key] = { from: ba[key], to: bb[key] };
+      }
+    }
+    if (Object.keys(changes).length > 0) {
+      modifiedBones.push({ name: ba.name, changes });
+    }
+  }
+
+  return {
+    identifier_changed: a.identifier !== b.identifier ? { from: a.identifier, to: b.identifier } : null,
+    texture_size_changed: (a.texture_width !== b.texture_width || a.texture_height !== b.texture_height)
+      ? { from: [a.texture_width, a.texture_height], to: [b.texture_width, b.texture_height] }
+      : null,
+    cube_count_delta: b.cubes.length - a.cubes.length,
+    locator_count_delta: b.locators.length - a.locators.length,
+    added_bones: addedBones,
+    removed_bones: removedBones,
+    modified_bones: modifiedBones,
+    equal: a.identifier === b.identifier
+      && a.texture_width === b.texture_width
+      && a.texture_height === b.texture_height
+      && a.cubes.length === b.cubes.length
+      && a.locators.length === b.locators.length
+      && addedBones.length === 0
+      && removedBones.length === 0
+      && modifiedBones.length === 0
+      && JSON.stringify(compileBedrockGeometry(a)) === JSON.stringify(compileBedrockGeometry(b)),
+  };
+}
+
+/**
+ * Bounded Undo/Redo history manager for stateful headless modeling sessions.
+ */
+export class ProjectHistory {
+  constructor(initialProject, maxStates = 64) {
+    this.states = [cloneProject(initialProject)];
+    this.cursor = 0;
+    this.maxStates = maxStates;
+  }
+
+  current() {
+    return cloneProject(this.states[this.cursor]);
+  }
+
+  push(project) {
+    this.states = this.states.slice(0, this.cursor + 1);
+    this.states.push(cloneProject(project));
+    if (this.states.length > this.maxStates) {
+      this.states.shift();
+    }
+    this.cursor = this.states.length - 1;
+  }
+
+  undo() {
+    if (this.cursor <= 0) return null;
+    this.cursor--;
+    return this.current();
+  }
+
+  redo() {
+    if (this.cursor >= this.states.length - 1) return null;
+    this.cursor++;
+    return this.current();
+  }
+}
+
+export {
+  compileBedrockGeometry,
+  compileLegacyBedrockGeometry,
+  compileBedrockAnimations,
+  compileAnimationControllers,
+  compileBBModel,
+  extractEmbeddedTexturePNG,
+  attachEmbeddedTexturePNG,
+};
