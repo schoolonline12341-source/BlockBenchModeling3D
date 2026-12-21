@@ -563,9 +563,10 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       sendJSON(200, { stack: body.anim_stack, ...sampleAnimationStack(stackEntries, atTime, built.env) });
       return;
     }
-    const anim = resolveAnimationByName(animProject.animations, body?.name);
-    if (body?.name && !anim) {
-      sendJSON(400, { error: `Animation '${body.name}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
+    const reqName = body?.name ?? body?.animation_name;
+    const anim = resolveAnimationByName(animProject.animations, reqName);
+    if (reqName && !anim) {
+      sendJSON(400, { error: `Animation '${reqName}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
       return;
     }
     if (!anim) {
