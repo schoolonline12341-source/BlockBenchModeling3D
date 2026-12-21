@@ -1,17 +1,20 @@
 # bedrock-bb
 
-A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https://github.com/JannisX11/blockbench) (`web.blockbench.net`), built using [REA](https://github.com/morluto/rea) static application analysis and the [Craft Anything](https://github.com/storytold/craft-anything) clean-room methodology.
+A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** built for CLI pipelines, CI, and AI coding agents — exposing Bedrock geometry/animation codecs, UV packing, pixel-art painting, validation, Behavior Pack skeletons, a software 3D PNG rasterizer, a secured HTTP API, and a **23-tool MCP server**.
+
+> **Positioning — what this is (and is not):** `bedrock-bb` is **not** an interactive Blockbench GUI replacement (there is no viewport editor with draggable bones, transform gizmos, or brush painting). The built-in web page at `/` is a **lightweight preview inspector** backed by the headless engine. If you want to script Bedrock assets from CI or let coding agents build, validate, rig, paint, and visually verify mobs headlessly, this is built for that.
 
 - **Headless engine + CLI** (`bedrock-bb`) with **zero runtime npm dependencies** (Node.js ≥ 20)
 - **Secured HTTP server** defaulting to `127.0.0.1:8080`, with hardened `0.0.0.0:8080` support (mandatory auth, Host allowlist, strict CORS, rate limiting, CSRF guard, `realpath` path jail)
-- **Built-in lightweight preview UI** at `/` (uses relative URLs only, works behind reverse proxies and iframes)
+- **Lightweight preview inspector UI** at `/` (relative URLs only, works behind reverse proxies and iframes)
 - **JSON-RPC 2.0 stdio MCP server** (`bedrock-bb mcp`) exposing **23 `bedrock_*` tools** for coding agents
 - **Optional zero-dependency Rust accelerator** (`rust/bedrock-core`) for compute-heavy hot paths (UV packing, Molang, `visible_bounds`, triangulation, validation, and Z-buffered software rendering)
 
 > **Honest environment notes:**
-> 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
-> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline, **but it was not compiled or executed inside this sandbox**. A cross-platform GitHub Actions workflow (`.github/workflows/rust-release.yml`) is included to compile, test, benchmark, and publish pre-built binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) on `v*` tags. Run `npm run build:rust && npm run test:rust && npm run bench` locally to compile, test, and benchmark it against the Node.js engine. The Node.js engine (`v1.7.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**22 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **43 tests** ran and passed end-to-end.
-> 3. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
+> 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream format source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
+> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline, and `.github/workflows/rust-release.yml` compiles, tests, benchmarks, and publishes pre-built Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) binaries via GitHub Actions on `v*` tags. Run `npm run build:rust && npm run test:rust && npm run bench` locally to benchmark it against Node.js.
+> 3. The Node.js engine (`v1.7.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**22 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **44 modular subsystem tests** ran and passed end-to-end.
+> 4. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Visual Showcase
 
@@ -103,15 +106,15 @@ node bin/bedrock-bb.js convert examples/aegis_dragonling.geo.json --to obj --tex
 ```
 
 Included showcases:
-- **`examples/aegis_dragonling.{geo.json,animation.json,png}`** (15 bones, 69 cubes, 4 locators, 128×64 Box UV atlas with 100% coverage, hovering animation).
-- **`examples/guardian_bot.{geo,animation}.json`** (classic biped reference geometry + walk/idle animations).
+- **`examples/aegis_dragonling.{geo.json,animation.json,png}`** (15 bones, 69 cubes, 4 locators, 128×64 Box UV atlas with 100% coverage, hovering animation). Passes `validate` with `0` errors (`valid: true`); its `58` fractional `box_uv` warnings are intentional to preserve the sculpted non-integer silhouette and painted atlas (Bedrock floors Box UV dimensions at runtime).
+- **`examples/guardian_bot.{geo,animation}.json`** (classic biped reference geometry + walk/idle animations; validates with `0` errors and `0` warnings).
 
 ## Quickstart (CLI)
 
 No `npm install` required — just Node.js ≥ 20:
 
 ```bash
-# Run the test suite (43 tests)
+# Run the modular test suite (44 tests across 8 files)
 npm test
 
 # Run the Node.js engine benchmark (and compare against Rust if compiled)

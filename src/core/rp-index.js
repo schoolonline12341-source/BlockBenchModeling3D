@@ -143,8 +143,13 @@ export function indexResourcePack(rootDir, opts = {}) {
           });
         }
       }
-      if (j['minecraft:render_controllers'] && typeof j['minecraft:render_controllers'] === 'object' && !Array.isArray(j['minecraft:render_controllers'])) {
-        for (const key of Object.keys(j['minecraft:render_controllers'])) {
+      const rcMap = (j.render_controllers && typeof j.render_controllers === 'object' && !Array.isArray(j.render_controllers))
+        ? j.render_controllers
+        : ((j['minecraft:render_controllers'] && typeof j['minecraft:render_controllers'] === 'object' && !Array.isArray(j['minecraft:render_controllers']))
+          ? j['minecraft:render_controllers']
+          : null);
+      if (rcMap) {
+        for (const key of Object.keys(rcMap)) {
           if (key.length > 0) renderControllers.push({ id: key, file: rel });
         }
       }
