@@ -184,6 +184,10 @@ export function createBedrockServer(opts = {}) {
         authEnabled: Boolean(authToken),
       });
     } catch (err) {
+      if (err.pluginError) {
+        sendJSON(err.statusCode || 400, err.pluginError);
+        return;
+      }
       const status = err.statusCode || (
         /escape|traversal|dotfile|symlink|not permitted/i.test(err.message) ? 403
           : /ENOENT/i.test(err.code || err.message) ? 404

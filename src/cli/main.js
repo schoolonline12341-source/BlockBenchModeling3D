@@ -32,7 +32,15 @@ import { validateFullPack } from '../core/pack-validator.js';
 import { buildMcaddonBuffer } from '../core/zip.js';
 import { createCreatureTemplate } from '../core/creature-templates.js';
 import { buildMobPack, createMobProject, savePackArtifacts } from '../core/mob-project.js';
-import { describeCubeUVMap, inspectTexture, loadTextureFromFile, parseColor, runPaintPipeline } from '../core/painter.js';
+import { applyPaintOp, createTexture, describeCubeUVMap, inspectTexture, loadTextureFromFile, parseColor, runPaintPipeline } from '../core/painter.js';
+import {
+  applyOpsWithPlugins,
+  collectPreviewOverlays,
+  getPluginCapabilities,
+  normalizeEnabledPlugins,
+  runPaintWithPlugins,
+  runPluginAction,
+} from '../core/plugins.js';
 import { buildBehaviorPackArtifacts } from '../core/behavior-pack.js';
 import { stitchTextures } from '../core/texture-stitch.js';
 import { bakeAnimation } from '../core/bake.js';
@@ -145,6 +153,8 @@ Usage:
   bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
   bedrock-bb diff <a.json> <b.json>
+  bedrock-bb plugins
+  bedrock-bb plugin-run <plugin_id> <action> --plugin <plugin_id> [--input JSON|@file] [--out file]
   bedrock-bb serve [--host 127.0.0.1|0.0.0.0] [--port 8080] [--auth-token TOKEN | --token-file FILE | --generate-token | --unsafe-no-auth] [--allowed-hosts a,b] [--allowed-origins a,b] [--workspace DIR] [--api-only] [--rate-limit N]
   bedrock-bb mcp [--workspace DIR]
   bedrock-bb engine
@@ -162,6 +172,27 @@ export async function runCLI(argv = process.argv.slice(2)) {
 
   if (cmd === 'capabilities') {
     process.stdout.write(JSON.stringify(getCapabilities(), null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'plugins') {
+    process.stdout.write(JSON.stringify({ enabled_by_default: false, available_plugins: getPluginCapabilities() }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'plugin-run') {
+    const pluginId = positionals[1];
+    const action = positionals[2];
+    if (!pluginId || !action) throw new Error('Usage: bedrock-bb plugin-run <plugin_id> <action> --plugin <plugin_id> [--input JSON|@file] [--out file]');
+    const rawPlugins = flags.plugin ? (Array.isArray(flags.plugin) ? flags.plugin : [flags.plugin]) : [];
+    let input = {};
+    if (flags.input) {
+      const s = String(flags.input);
+      input = s.startsWith('@') ? readJsonFile(s.slice(1)) : parseJSONWithComments(s);
+    }
+    const out = await runPluginAction(pluginId, action, input, rawPlugins, { workspaceRoot: process.cwd() });
+    if (flags.out) writeFileEnsureDir(flags.out, JSON.stringify(out.result, null, 2) + '\n');
+    process.stdout.write(JSON.stringify(flags.out ? { saved: flags.out, plugin: out.plugin, action: out.action, kind: out.kind, enabled_plugins: out.enabled_plugins } : out, null, 2) + '\n');
     return 0;
   }
 
@@ -307,7 +338,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const project = parseAnyBedrockJSON(existingRaw, parseOpts);
     const beforeProj = flags['dry-run'] ? cloneProject(project) : null;
     const ops = collectOps(flags);
-    const results = ops.map((item) => applyProjectOp(project, item));
+    const cliPlugins = flags.plugin ? (Array.isArray(flags.plugin) ? flags.plugin : [flags.plugin]) : [];
+    const { results, enabled_plugins } = await applyOpsWithPlugins(project, ops, cliPlugins, applyProjectOp, { workspaceRoot: process.cwd() });
+    const pluginEcho = enabled_plugins.length > 0 ? { enabled_plugins } : {};
     let atlas = null;
     if (flags['pack-uv']) {
       const srcTex = flags.texture ? loadTextureFromFile(resolve(flags.texture)) : null;
@@ -323,6 +356,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
     if (flags['dry-run']) {
       process.stdout.write(JSON.stringify({
         dry_run: true,
+        ...pluginEcho,
         results,
         atlas,
         diff: diffProjects(beforeProj, project),
@@ -334,7 +368,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const compiled = serializeProjectForPath(project, outPath, existingRaw);
     if (flags.out) {
       writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
-      process.stdout.write(JSON.stringify({ saved: flags.out, results, atlas, summary: getProjectSummary(project) }, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ saved: flags.out, ...pluginEcho, results, atlas, summary: getProjectSummary(project) }, null, 2) + '\n');
     } else {
       process.stdout.write(JSON.stringify(compiled, null, 2) + '\n');
     }
@@ -348,7 +382,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const embeddedPng = extractEmbeddedTexturePNG(project);
     const baseTex = flags.base ? loadTextureFromFile(resolve(flags.base)) : (embeddedPng ? decodePNG(embeddedPng) : null);
     const ops = collectOps(flags);
-    const painted = runPaintPipeline(project, ops, baseTex);
+    const cliPlugins = flags.plugin ? (Array.isArray(flags.plugin) ? flags.plugin : [flags.plugin]) : [];
+    const painted = await runPaintWithPlugins(project, ops, baseTex, cliPlugins, { createTexture, applyPaintOp, encodePNG }, { workspaceRoot: process.cwd() });
+    const pluginEcho = painted.enabled_plugins.length > 0 ? { enabled_plugins: painted.enabled_plugins } : {};
     if (flags.out) writeFileEnsureDir(flags.out, painted.png);
     if (flags['embed-into']) {
       attachEmbeddedTexturePNG(project, painted.png, flags.out ? basename(flags.out) : `${project.identifier}.png`);
@@ -357,6 +393,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
     process.stdout.write(JSON.stringify({
       saved: flags.out || null,
       embedded_into: flags['embed-into'] || null,
+      ...pluginEcho,
       ops_applied: painted.results.length,
       bytes: painted.png.length,
       inspect: inspectTexture(painted.texture, project),
@@ -430,19 +467,30 @@ export async function runCLI(argv = process.argv.slice(2)) {
       }
     }
     const ops = collectOps(flags);
-    const results = [];
-    for (const op of ops) {
-      const res = applyAnimationOp(anims, op);
-      anims = res.animations;
-      results.push(res.result);
-    }
+    const cliPlugins = flags.plugin ? (Array.isArray(flags.plugin) ? flags.plugin : [flags.plugin]) : [];
+    const enabled = normalizeEnabledPlugins(cliPlugins);
+    const tempProj = targetProj || createProject({ identifier: 'animations' });
+    tempProj.animations = anims;
+    const { results } = await applyOpsWithPlugins(
+      tempProj,
+      ops,
+      enabled,
+      (_p, op) => {
+        const res = applyAnimationOp(tempProj.animations, op);
+        tempProj.animations = res.animations;
+        return res.result;
+      },
+      { workspaceRoot: process.cwd() }
+    );
+    anims = tempProj.animations;
+    const pluginEcho = enabled.length > 0 ? { enabled_plugins: enabled } : {};
     if (isOutBbmodel || (targetProj && !flags.out)) {
       const proj = targetProj || createProject({ identifier: 'animations' });
       proj.animations = anims;
       const json = JSON.stringify(serializeProjectForPath(proj, flags.out || 'out.bbmodel'), null, 2) + '\n';
       if (flags.out) {
         writeFileEnsureDir(flags.out, json);
-        process.stdout.write(JSON.stringify({ saved: flags.out, embedded_in_bbmodel: true, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
+        process.stdout.write(JSON.stringify({ saved: flags.out, embedded_in_bbmodel: true, ...pluginEcho, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
       } else {
         process.stdout.write(json);
       }
@@ -451,7 +499,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       const json = JSON.stringify(compiled, null, 2) + '\n';
       if (flags.out) {
         writeFileEnsureDir(flags.out, json);
-        process.stdout.write(JSON.stringify({ saved: flags.out, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
+        process.stdout.write(JSON.stringify({ saved: flags.out, ...pluginEcho, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })), ops_applied: results.length }, null, 2) + '\n');
       } else {
         process.stdout.write(json);
       }
@@ -771,7 +819,14 @@ export async function runCLI(argv = process.argv.slice(2)) {
       pose = sampleAnimationPose(anim, atTime, built.env).pose;
     }
     const treadmillSpeed = flags['treadmill-speed'] !== undefined ? Number(flags['treadmill-speed']) : 0;
-    const rendered = renderProjectPNG(project, {
+    const cliPlugins = flags.plugin ? (Array.isArray(flags.plugin) ? flags.plugin : [flags.plugin]) : [];
+    const previewInfo = cliPlugins.length > 0
+      ? await collectPreviewOverlays(project, cliPlugins, { time: atTime })
+      : { enabled_plugins: [], cubes: [], overlays: [] };
+    const renderProj = previewInfo.cubes.length > 0
+      ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
+      : project;
+    const rendered = renderProjectPNG(renderProj, {
       width,
       height,
       view: flags.view || 'iso',
@@ -801,6 +856,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       reference_triangles: rendered.reference_triangles,
       textured: Boolean(texture),
       bytes: rendered.png.length,
+      ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}),
     }) + '\n');
     return 0;
   }

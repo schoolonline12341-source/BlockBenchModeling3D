@@ -5,6 +5,8 @@
 
 import { DISPLAY_SLOTS, FACE_NAMES } from './model.js';
 import { CAMERA_PRESETS } from './renderer.js';
+import { EASINGS } from './easing.js';
+import { getPluginCapabilities } from './plugins.js';
 
 export function getCapabilities() {
   return {
@@ -40,8 +42,9 @@ export function getCapabilities() {
       'quadruped_rig', 'dragon_rig', 'bird_rig', 'fish_rig', 'serpent_rig', 'spider_rig', 'small_biped_rig',
     ],
     texture_presets: ['wolf', 'dragon', 'robin', 'ocean', 'spider', 'serpent', 'forest_spirit'],
+    easings: Object.keys(EASINGS),
     creature_params: ['scale', 'bodyScale', 'headScale', 'legLength', 'neckLength', 'wingspan', 'tailSegments', 'snapInt'],
-    pack_features: ['client_entity_builder', 'render_controller_builder', 'behavior_pack_builder', 'spawn_rules_builder', 'loot_table_builder', 'rp_assets', 'whole_pack_validator', 'mcaddon_packager', 'unified_mob_project', 'lossless_mob_v2', 'life_simulation_env', 'dry_run_diff'],
+    pack_features: ['client_entity_builder', 'render_controller_builder', 'behavior_pack_builder', 'spawn_rules_builder', 'loot_table_builder', 'rp_assets', 'pack_icon', 'whole_pack_validator', 'mcaddon_packager', 'unified_mob_project', 'lossless_mob_v2', 'life_simulation_env', 'dry_run_diff', 'opt_in_plugins'],
     geometry_ops: {
       add_bone: ['name', 'parent?', 'origin?', 'rotation?', 'binding?', 'material?', 'mirror_uv?', 'reset?', 'inflate?'],
       update_bone: ['target', 'new_name?', 'parent?', 'origin?', 'rotation?', 'binding?', 'material?', 'mirror_uv?', 'reset?', 'inflate?'],
@@ -112,6 +115,7 @@ export function getCapabilities() {
       add_state_controller: ['name?', 'moveSlot?'],
       bake_animation: ['animation', 'name?', 'fps?', 'length?', 'loop?', 'override?', 'keep_effects?', 'replace?', 'ik?'],
       apply_easing: ['animation', 'easing', 'bone?', 'channel?', 'start_time?', 'end_time?', 'fps?', 'include_steps?'],
+      extract_root_motion: ['animation', 'root_bone?', 'driver_bone?', 'name?', 'fps?', 'length?', 'loop?', 'keep_effects?', 'replace?'],
       apply_animation_preset: ['preset (18 standard presets — see molang_presets)', 'animation?', 'bone?', 'amplitude?', 'speed?', 'max_pitch?', 'max_yaw?', 'include_arms?'],
     },
     op_schemas: {
@@ -176,6 +180,7 @@ export function getCapabilities() {
       add_state_controller: { type: 'object', required: ['type'], properties: { type: { const: 'add_state_controller' }, name: { type: 'string' }, moveSlot: { type: 'string' } } },
       bake_animation: { type: 'object', required: ['type', 'animation'], properties: { type: { const: 'bake_animation' }, animation: { type: 'string' }, name: { type: 'string' }, fps: { type: 'number' }, length: { type: 'number' }, loop: { enum: ['loop', 'once', 'hold_on_last_frame'] }, override: { type: 'boolean' }, keep_effects: { type: 'boolean' }, replace: { type: 'boolean' }, ik: { type: 'array' } } },
       apply_easing: { type: 'object', required: ['type', 'animation', 'easing'], properties: { type: { const: 'apply_easing' }, animation: { type: 'string' }, easing: { type: 'string' }, bone: { type: 'string' }, channel: { enum: ['rotation', 'position', 'scale'] }, start_time: { type: 'number' }, end_time: { type: 'number' }, fps: { type: 'number' }, include_steps: { type: 'boolean' } } },
+      extract_root_motion: { type: 'object', required: ['type', 'animation'], properties: { type: { const: 'extract_root_motion' }, animation: { type: 'string' }, root_bone: { type: 'string' }, driver_bone: { type: 'string' }, name: { type: 'string' }, fps: { type: 'number' }, length: { type: 'number' }, loop: { enum: ['loop', 'once', 'hold_on_last_frame'] }, keep_effects: { type: 'boolean' }, replace: { type: 'boolean' } } },
       apply_animation_preset: { type: 'object', required: ['type', 'preset'], properties: { type: { const: 'apply_animation_preset' }, preset: { enum: ['head_look', 'walk_legs', 'idle_breathe', 'wing_flap', 'tail_wag', 'quadruped_walk', 'quadruped_run', 'fly_cycle', 'swim_cycle', 'attack_melee', 'hurt_flash', 'death_fall', 'eat', 'sleep', 'sit', 'baby_scale', 'ridden_idle', 'ear_twitch'] }, animation: { type: 'string' }, bone: { type: 'string' }, amplitude: { type: 'number' }, speed: { type: 'number' }, max_pitch: { type: 'number' }, max_yaw: { type: 'number' }, include_arms: { type: 'boolean' } } },
     },
     paint_op_schemas: {
@@ -213,5 +218,7 @@ export function getCapabilities() {
     named_colors: 'Supports #RGB, #RRGGBB, #RRGGBBAA, [r,g,b,a?], rgb()/rgba(), and named CSS/material colors.',
     workspace_workflow: 'Save live multi-turn projects as `.bbmodel` (preserves named cubes, embedded PNG textures, animations, animation controllers, texture meshes, bounding boxes, and display transforms). Export final runtime files via `export-pack` / `bedrock_export_pack` / `POST /api/export-pack`.',
     workspace_tools: ['bedrock_list_files', 'bedrock_read_file', 'bedrock_write_file', 'bedrock_delete_file', 'bedrock_export_pack', 'bedrock_controller_edit'],
+    plugins_note: 'All plugins in available_plugins are disabled by default and load only when explicitly approved via plugins: ["<id>"] (CLI: --plugin <id>). Preview-class plugins never mutate projects or write into exports.',
+    available_plugins: getPluginCapabilities(),
   };
 }

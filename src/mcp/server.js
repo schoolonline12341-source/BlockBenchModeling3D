@@ -31,7 +31,14 @@ import {
   parseAnyBedrockJSON,
   serializeProjectForPath,
 } from '../core/ops.js';
-import { describeCubeUVMap, inspectTexture, loadTextureFromFile, runPaintPipeline } from '../core/painter.js';
+import { applyPaintOp, createTexture, describeCubeUVMap, inspectTexture, loadTextureFromFile, runPaintPipeline } from '../core/painter.js';
+import {
+  applyOpsWithPlugins,
+  collectPreviewOverlays,
+  normalizeEnabledPlugins,
+  runPaintWithPlugins,
+  runPluginAction,
+} from '../core/plugins.js';
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
@@ -165,6 +172,8 @@ const TOOLS = [
         path: { type: 'string' },
         model: { type: 'object' },
         ops: { type: 'array', items: { type: 'object' } },
+        plugins: { type: 'array', items: { type: 'string' }, description: 'Explicit opt-in plugin IDs to enable for this call.' },
+        plugin_action: { type: 'object', description: 'Optional standalone plugin action { plugin, action, input } (requires plugin listed in plugins).' },
         pack_uv: { type: 'boolean' },
         dry_run: { type: 'boolean', description: 'Return diffProjects + validation without writing files.' },
         output_path: { type: 'string' },
@@ -198,6 +207,7 @@ const TOOLS = [
         model: { type: 'object' },
         base_texture_path: { type: 'string' },
         ops: { type: 'array', items: { type: 'object' } },
+        plugins: { type: 'array', items: { type: 'string' }, description: 'Explicit opt-in plugin IDs to enable for this call.' },
         output_path: { type: 'string' },
         embed_into_path: { type: 'string' },
         return_image: { type: 'boolean' },
@@ -240,6 +250,7 @@ const TOOLS = [
         path: { type: 'string' },
         animations: { type: 'object' },
         ops: { type: 'array', items: { type: 'object' } },
+        plugins: { type: 'array', items: { type: 'string' }, description: 'Explicit opt-in plugin IDs to enable for this call.' },
         output_path: { type: 'string' },
       },
     },
@@ -359,6 +370,8 @@ const TOOLS = [
         seat_locator: { type: 'string', description: 'Preview-only locator name for the seat marker crosshair.' },
         seat_xray: { type: 'boolean' },
         treadmill_speed: { type: 'number', description: 'Preview-only ground grid scroll speed (model units/sec).' },
+        plugins: { type: 'array', items: { type: 'string' }, description: 'Explicit opt-in preview-class plugins (e.g. animated_platforms, reference_models, hitbox_guard).' },
+        plugin_opts: { type: 'object', description: 'Optional per-plugin preview parameters.' },
         width: { type: 'number' },
         height: { type: 'number' },
         return_image: { type: 'boolean' },
@@ -477,7 +490,7 @@ function wrapResult(data, pngBuffer = null) {
   return { content };
 }
 
-function callTool(name, args, workspaceRoot) {
+async function callTool(name, args, workspaceRoot) {
   switch (name) {
     case 'bedrock_capabilities':
       return wrapResult(getCapabilities());
@@ -601,14 +614,21 @@ function callTool(name, args, workspaceRoot) {
       return wrapResult({ summary: getProjectSummary(project), validation: validateProject(project) });
     }
     case 'bedrock_edit': {
+      if (args.plugin_action && typeof args.plugin_action === 'object') {
+        const pa = args.plugin_action;
+        const out = await runPluginAction(String(pa.plugin || ''), String(pa.action || ''), pa.input || {}, args.plugins || [], { workspaceRoot });
+        return wrapResult(out);
+      }
       const { raw: existingRaw, project } = loadModelRaw(args, workspaceRoot);
       const beforeProj = args.dry_run ? cloneProject(project) : null;
-      const results = (args.ops || []).map((op) => applyProjectOp(project, op));
+      const { results, enabled_plugins } = await applyOpsWithPlugins(project, args.ops || [], args.plugins, applyProjectOp, { workspaceRoot });
+      const pluginEcho = enabled_plugins.length > 0 ? { enabled_plugins } : {};
       if (args.pack_uv) packUVAtlas(project);
       if (args.dry_run) {
         return wrapResult({
           dry_run: true,
           saved: null,
+          ...pluginEcho,
           results,
           diff: diffProjects(beforeProj, project),
           summary: getProjectSummary(project),
@@ -621,6 +641,7 @@ function callTool(name, args, workspaceRoot) {
       return wrapResult({
         saved: args.output_path || null,
         format_saved: String(outPath).toLowerCase().endsWith('.bbmodel') ? 'bbmodel' : 'bedrock',
+        ...pluginEcho,
         results,
         summary: getProjectSummary(project),
         validation: validateProject(project),
@@ -647,7 +668,15 @@ function callTool(name, args, workspaceRoot) {
       const baseTex = args.base_texture_path
         ? loadTextureFromFile(resolveJailedPath(workspaceRoot, args.base_texture_path, { mustBeFile: true }))
         : (embeddedPng ? decodePNG(embeddedPng) : null);
-      const painted = runPaintPipeline(project, args.ops || [], baseTex);
+      const painted = await runPaintWithPlugins(
+        project,
+        args.ops || [],
+        baseTex,
+        args.plugins,
+        { createTexture, applyPaintOp, encodePNG },
+        { workspaceRoot }
+      );
+      const pluginEcho = painted.enabled_plugins.length > 0 ? { enabled_plugins: painted.enabled_plugins } : {};
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, painted.png);
       if (args.embed_into_path) {
         attachEmbeddedTexturePNG(project, painted.png, args.output_path ? basename(args.output_path) : `${project.identifier}.png`);
@@ -656,6 +685,7 @@ function callTool(name, args, workspaceRoot) {
       return wrapResult({
         saved: args.output_path || null,
         embedded_into: args.embed_into_path || null,
+        ...pluginEcho,
         ops_applied: painted.results.length,
         bytes: painted.png.length,
         inspect: inspectTexture(painted.texture, project),
@@ -697,23 +727,33 @@ function callTool(name, args, workspaceRoot) {
           }
         }
       }
-      const results = [];
-      for (const op of args.ops || []) {
-        const r = applyAnimationOp(anims, op);
-        anims = r.animations;
-        results.push(r.result);
-      }
+      const enabled = normalizeEnabledPlugins(args.plugins);
+      const tempProj = targetProj || createProject({ identifier: 'animations' });
+      tempProj.animations = anims;
+      const { results } = await applyOpsWithPlugins(
+        tempProj,
+        args.ops || [],
+        enabled,
+        (_p, op) => {
+          const r = applyAnimationOp(tempProj.animations, op);
+          tempProj.animations = r.animations;
+          return r.result;
+        },
+        { workspaceRoot }
+      );
+      anims = tempProj.animations;
+      const pluginEcho = enabled.length > 0 ? { enabled_plugins: enabled } : {};
       const outBbmodel = typeof args.output_path === 'string' && args.output_path.toLowerCase().endsWith('.bbmodel');
       if (outBbmodel || (targetProj && !args.output_path)) {
         const proj = targetProj || createProject({ identifier: 'animations' });
         proj.animations = anims;
         const compiled = compileBBModel(proj);
         if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
-        return wrapResult({ saved: args.output_path || null, embedded_in_bbmodel: true, ops_applied: results.length, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })) });
+        return wrapResult({ saved: args.output_path || null, embedded_in_bbmodel: true, ...pluginEcho, ops_applied: results.length, animations: anims.map((a) => ({ name: a.name, length: a.length, loop: a.loop })) });
       }
       const compiled = compileBedrockAnimations(anims);
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
-      return wrapResult({ saved: args.output_path || null, ops_applied: results.length, animations: compiled });
+      return wrapResult({ saved: args.output_path || null, ...pluginEcho, ops_applied: results.length, animations: compiled });
     }
     case 'bedrock_controller_edit': {
       let targetProj = null;
@@ -920,7 +960,13 @@ function callTool(name, args, workspaceRoot) {
         }
         pose = sampleAnimationPose(anim, atTime, built.env).pose;
       }
-      const rendered = renderProjectPNG(project, {
+      const previewInfo = args.plugins
+        ? await collectPreviewOverlays(project, args.plugins, { ...(args.plugin_opts || {}), time: atTime })
+        : { enabled_plugins: [], cubes: [], overlays: [] };
+      const renderProj = previewInfo.cubes.length > 0
+        ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
+        : project;
+      const rendered = renderProjectPNG(renderProj, {
         view: args.view || 'iso',
         yaw: args.yaw,
         pitch: args.pitch,
@@ -940,7 +986,7 @@ function callTool(name, args, workspaceRoot) {
         pose,
       });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, rendered.png);
-      return wrapResult({ saved: args.output_path || null, width: rendered.width, height: rendered.height, triangles: rendered.triangles, reference_triangles: rendered.reference_triangles, textured: Boolean(texture), bytes: rendered.png.length }, args.return_image ? rendered.png : null);
+      return wrapResult({ saved: args.output_path || null, width: rendered.width, height: rendered.height, triangles: rendered.triangles, reference_triangles: rendered.reference_triangles, textured: Boolean(texture), bytes: rendered.png.length, ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}) }, args.return_image ? rendered.png : null);
     }
     case 'bedrock_render_sheet': {
       const project = loadModel(args, workspaceRoot);
@@ -1037,7 +1083,9 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
     process.stdout.write(JSON.stringify(msg) + '\n');
   }
 
-  rl.on('line', (line) => {
+  // Serialize stdin requests so pipelined JSON-RPC lines execute strictly in order.
+  let queue = Promise.resolve();
+  async function handleLine(line) {
     const trimmed = line.trim();
     if (!trimmed) return;
     let req;
@@ -1071,7 +1119,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
       } else if (method === 'tools/list') {
         write({ jsonrpc: '2.0', id, result: { tools: TOOLS } });
       } else if (method === 'tools/call') {
-        const resObj = callTool(params?.name, params?.arguments || {}, workspaceRoot);
+        const resObj = await callTool(params?.name, params?.arguments || {}, workspaceRoot);
         write({ jsonrpc: '2.0', id, result: resObj });
       } else {
         write({ jsonrpc: '2.0', id, error: { code: -32601, message: `Method not found: ${method}` } });
@@ -1082,9 +1130,12 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
         id,
         result: {
           isError: true,
-          content: [{ type: 'text', text: String(err.message || err) }],
+          content: [{ type: 'text', text: err.pluginError ? JSON.stringify(err.pluginError) : String(err.message || err) }],
         },
       });
     }
+  }
+  rl.on('line', (line) => {
+    queue = queue.then(() => handleLine(line));
   });
 }

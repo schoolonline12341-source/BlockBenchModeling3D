@@ -429,9 +429,9 @@ export function buildBehaviorPackArtifacts(project, opts = {}) {
     components['minecraft:behavior.follow_parent'] = { priority: 5, speed_multiplier: 1.1 };
   }
 
-  // Auto-wire `minecraft:rideable` when a `seat` locator exists OR explicitly requested
+  // Auto-wire `minecraft:rideable` when a `seat` locator exists OR explicitly requested (explicit `rideable: false` opts out)
   const seatLoc = (project.locators || []).find((l) => String(l.name).toLowerCase().includes('seat'));
-  const wantRideable = Boolean(seatLoc) || Boolean(bCfg.rideable);
+  const wantRideable = bCfg.rideable === false ? false : (Boolean(seatLoc) || Boolean(bCfg.rideable));
   if (wantRideable) {
     const pos = seatLoc?.position || [0, Math.max(8, Math.round(collision.height * 12)), 0];
     components['minecraft:rideable'] = {

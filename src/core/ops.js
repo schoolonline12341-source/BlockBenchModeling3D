@@ -32,7 +32,7 @@ import { applyShapeBuilder } from './shapes.js';
 import { roundNum } from './math.js';
 import { optimizeFaces } from './optimize.js';
 import { stitchTextures } from './texture-stitch.js';
-import { bakeAnimation, easeVectorAt } from './bake.js';
+import { bakeAnimation, easeVectorAt, extractRootMotion } from './bake.js';
 import { buildBehaviorPackArtifacts } from './behavior-pack.js';
 import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, buildMobStateController, setupRigSlots } from './mob-presets.js';
 import { CREATURE_TEMPLATES, createCreatureTemplate } from './creature-templates.js';
@@ -1518,6 +1518,36 @@ export function applyProjectOp(project, op) {
         }
       }
       return { animation: anim.name, easing: String(op.easing || 'linear'), keys_inserted: keysInserted };
+    }
+    case 'extract_root_motion': {
+      const anim = resolveAnimationByName(project.animations, op.animation);
+      if (!anim) throw new Error(`extract_root_motion: animation '${op.animation}' not found`);
+      const rootBone = op.root_bone || op.rootBone || 'root';
+      const driverBone = op.driver_bone || op.driverBone || 'body';
+      const rm = extractRootMotion(project, { animation: anim, rootBone, driverBone, env: op.env || {} });
+      const baked = bakeAnimation(project, {
+        animation: anim,
+        name: op.name || anim.name,
+        fps: op.fps ?? 20,
+        length: op.length ?? anim.length,
+        loop: op.loop ?? anim.loop,
+        keep_effects: op.keep_effects !== false,
+        poseAtTime: rm.poseAtTime,
+      });
+      if (op.replace === false) {
+        project.animations.push(baked.animation);
+      } else {
+        const idx = project.animations.indexOf(anim);
+        if (idx >= 0) project.animations[idx] = baked.animation;
+      }
+      return {
+        animation: baked.animation.name,
+        root_bone: rootBone,
+        driver_bone: driverBone,
+        baked_keys: baked.baked_keys,
+        bones_baked: baked.bones_baked,
+        warnings: rm.warnings,
+      };
     }
     case 'set_meta': {
       if (op.identifier) project.identifier = String(op.identifier).replace(/^geometry\./, '');

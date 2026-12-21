@@ -27,7 +27,15 @@ import {
   extractEmbeddedTexturePNG,
   parseAnyBedrockJSON,
 } from '../core/ops.js';
-import { describeCubeUVMap, inspectTexture, parseColor, runPaintPipeline } from '../core/painter.js';
+import { applyPaintOp, createTexture, describeCubeUVMap, inspectTexture, parseColor, runPaintPipeline } from '../core/painter.js';
+import {
+  applyOpsWithPlugins,
+  collectPreviewOverlays,
+  getPluginCapabilities,
+  normalizeEnabledPlugins,
+  runPaintWithPlugins,
+  runPluginAction,
+} from '../core/plugins.js';
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
@@ -116,6 +124,16 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
 
   if (method === 'GET' && pathname === '/api/capabilities') {
     sendJSON(200, getCapabilities());
+    return;
+  }
+
+  // Run an explicitly approved opt-in plugin action (never auto-enabled)
+  if (method === 'POST' && pathname === '/api/plugin-run') {
+    const pluginId = String(body?.plugin || '').trim();
+    const action = String(body?.action || '').trim();
+    const enabled = body?.plugins || [];
+    const out = await runPluginAction(pluginId, action, body?.input || {}, enabled, { workspaceRoot });
+    sendJSON(200, out);
     return;
   }
 
@@ -321,10 +339,12 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const project = coerceProject(body?.model);
     const beforeProj = body?.dry_run ? cloneProject(project) : null;
     const ops = Array.isArray(body?.ops) ? body.ops : [];
-    const results = ops.map((op) => applyProjectOp(project, op));
+    const { results, enabled_plugins } = await applyOpsWithPlugins(project, ops, body?.plugins, applyProjectOp, { workspaceRoot });
+    const pluginEcho = enabled_plugins.length > 0 ? { enabled_plugins } : {};
     if (body?.dry_run) {
       sendJSON(200, {
         dry_run: true,
+        ...pluginEcho,
         results,
         diff: diffProjects(beforeProj, project),
         summary: getProjectSummary(project),
@@ -333,6 +353,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       return;
     }
     sendJSON(200, {
+      ...pluginEcho,
       results,
       summary: getProjectSummary(project),
       geometry: compileBedrockGeometry(project),
@@ -405,9 +426,18 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const embeddedPng = extractEmbeddedTexturePNG(project);
     const baseTex = loadOptionalTexture(body, workspaceRoot)?.decoded || (embeddedPng ? decodePNG(embeddedPng) : null);
     const ops = Array.isArray(body?.ops) ? body.ops : [];
-    const painted = runPaintPipeline(project, ops, baseTex);
+    const painted = await runPaintWithPlugins(
+      project,
+      ops,
+      baseTex,
+      body?.plugins,
+      { createTexture, applyPaintOp, encodePNG },
+      { workspaceRoot }
+    );
+    const pluginEcho = painted.enabled_plugins.length > 0 ? { enabled_plugins: painted.enabled_plugins } : {};
     if (query.get('format') === 'json') {
       sendJSON(200, {
+        ...pluginEcho,
         ops_applied: painted.results.length,
         inspect: inspectTexture(painted.texture, project),
         png_base64: painted.png.toString('base64'),
@@ -489,7 +519,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
           ...(body.reference_tint !== undefined ? { tint: body.reference_tint === null ? null : parseColor(body.reference_tint) } : {}),
         }
       : undefined;
-    const rendered = renderProjectPNG(project, {
+    const previewInfo = body?.plugins
+      ? await collectPreviewOverlays(project, body.plugins, { ...(body?.plugin_opts || {}), time: atTime })
+      : { enabled_plugins: [], cubes: [], overlays: [] };
+    const renderProj = previewInfo.cubes.length > 0
+      ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
+      : project;
+    const rendered = renderProjectPNG(renderProj, {
       width: body?.width ?? 512,
       height: body?.height ?? 512,
       view: body?.view || 'iso',
@@ -516,6 +552,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
         height: rendered.height,
         triangles: rendered.triangles,
         reference_triangles: rendered.reference_triangles,
+        ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}),
         png_base64: rendered.png.toString('base64'),
       });
     } else {
@@ -609,13 +646,22 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'POST' && pathname === '/api/animate-edit') {
     let anims = body?.animations ? parseBedrockAnimations(body.animations) : [];
     const ops = Array.isArray(body?.ops) ? body.ops : [];
-    const results = [];
-    for (const op of ops) {
-      const res = applyAnimationOp(anims, op);
-      anims = res.animations;
-      results.push(res.result);
-    }
-    sendJSON(200, { results, animations: compileBedrockAnimations(anims) });
+    const enabled = normalizeEnabledPlugins(body?.plugins);
+    const tempProj = body?.model ? coerceProject(body.model) : { bones: [], cubes: [], animations: anims };
+    tempProj.animations = anims;
+    const { results } = await applyOpsWithPlugins(
+      tempProj,
+      ops,
+      enabled,
+      (_p, op) => {
+        const res = applyAnimationOp(tempProj.animations, op);
+        tempProj.animations = res.animations;
+        return res.result;
+      },
+      { workspaceRoot }
+    );
+    const pluginEcho = enabled.length > 0 ? { enabled_plugins: enabled } : {};
+    sendJSON(200, { ...pluginEcho, results, animations: compileBedrockAnimations(tempProj.animations) });
     return;
   }
 

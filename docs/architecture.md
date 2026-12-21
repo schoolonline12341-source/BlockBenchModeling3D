@@ -1,6 +1,6 @@
 # Architecture
 
-`bedrock-bb` (`v1.8.0`) is a clean-room, zero-runtime-dependency **headless Minecraft Bedrock mob builder & modeling engine** for CLI pipelines, CI, and AI coding agents (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `render_controllers`, `voxel_shape`, full Behavior Pack entities, `spawn_rules`, `loot_tables`, RP assets, `.mcaddon` archives, animations, animation controllers, and Bedrock `.bbmodel`). It is not an interactive GUI editor; the web page at `/` is a lightweight preview inspector.
+`bedrock-bb` (`v1.9.0`) is a clean-room, zero-runtime-dependency **headless Minecraft Bedrock mob builder & modeling engine** for CLI pipelines, CI, and AI coding agents (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `render_controllers`, `voxel_shape`, full Behavior Pack entities, `spawn_rules`, `loot_tables`, RP assets, `.mcaddon` archives, animations, animation controllers, and Bedrock `.bbmodel`), plus **21 opt-in clean-room headless plugins** under repo-root `plugins/`. It is not an interactive GUI editor; the web page at `/` is a lightweight preview inspector.
 
 ## Layers
 
@@ -37,6 +37,7 @@
    - `png.js`: Minimal RGBA 8-bit PNG encoder/decoder backed by `node:zlib` + CRC32.
    - `ops.js`: Preset generators (`empty`, `humanoid`, `block`, `crate`, `sword`), declarative edit ops (including `stitch_textures`, `optimize_faces`, `snap_to_grid`, `rename_bones`, `bake_animation`, `apply_easing`), X-plane mirroring, pack artifact export, deterministic model diff, and bounded Undo/Redo history.
    - `rust-bridge.js`: Optional JSON-over-stdin/stdout bridge to `rust/bedrock-core/target/release/bedrock-core` with transparent fallback to the Node.js engine.
+   - `plugins.js`: Zero-side-effect opt-in plugin catalog, approval gate (`plugin_not_enabled` / `unknown_plugin`), dynamic module loader, mixed `applyOpsWithPlugins` / `runPaintWithPlugins` pipelines, and non-mutating `collectPreviewOverlays`. All 21 plugins live under repo-root `plugins/<id>/{about.md,<id>.js}` (see `plugins/README.md`).
 
 2. **Optional Rust Accelerator (`rust/bedrock-core/`)**
    - Pure Rust 2021 `std`, **zero external crates** (builds offline once `rustc`/`cargo` are installed), with built-in `#[cfg(test)]` unit tests.
@@ -44,6 +45,6 @@
    - Benchmark Node.js vs compiled Rust side-by-side via `npm run bench` (`scripts/bench.mjs`).
 
 3. **Interfaces (`src/cli/`, `src/server/`, `src/mcp/`)**
-   - **CLI (`bin/bedrock-bb.js`)**: Scriptable commands (`capabilities`, `engine`, `preset`, `create`, `validate`, `edit`, `pack-uv`, `stitch-textures`, `bake-animation`, `import-vox`, `index-rp`, `texture-template`, `texture-info`, `paint`, `animate-edit`, `animate`, `convert`, `export-pack`, `render`, `render-sheet`, `molang`, `diff`, `serve`, `mcp`) with JSON output and deterministic exit codes.
-   - **Hardened HTTP API + Preview UI (`src/server/`)**: 22 API routes plus `GET /` UI, defaulting to `127.0.0.1:8080`. Binding to `0.0.0.0:8080` requires authentication unless `--unsafe-no-auth` is explicitly passed. Uses constant-time Bearer/X-API-Key checks, Host header allowlist (DNS-rebinding defense; permits `*.e2b.app` on non-loopback binds), strict deny-by-default CORS, `application/json` Content-Type enforcement (CSRF defense), `realpath` workspace path jail (blocks `../`, dotfiles, symlinks), sliding-window rate limiter, body size caps, and HTTP timeouts. The built-in HTML inspector at `/` uses relative URLs only.
-   - **MCP stdio Server (`src/mcp/server.js`)**: JSON-RPC 2.0 server exposing exactly **23** `bedrock_*` tools directly to coding agents.
+   - **CLI (`bin/bedrock-bb.js`)**: Scriptable commands (`capabilities`, `plugins`, `plugin-run`, `engine`, `preset`, `create`, `validate`, `edit`, `pack-uv`, `stitch-textures`, `bake-animation`, `import-vox`, `index-rp`, `texture-template`, `texture-info`, `paint`, `animate-edit`, `animate`, `convert`, `export-pack`, `render`, `render-sheet`, `molang`, `diff`, `serve`, `mcp`) with repeatable `--plugin <id>`, JSON output, and deterministic exit codes.
+   - **Hardened HTTP API + Preview UI (`src/server/`)**: 25 API routes (incl. `POST /api/plugin-run`) plus `GET /` UI, defaulting to `127.0.0.1:8080`. Binding to `0.0.0.0:8080` requires authentication unless `--unsafe-no-auth` is explicitly passed. Uses constant-time Bearer/X-API-Key checks, Host header allowlist (DNS-rebinding defense; permits `*.e2b.app` on non-loopback binds), strict deny-by-default CORS, `application/json` Content-Type enforcement (CSRF defense), `realpath` workspace path jail (blocks `../`, dotfiles, symlinks), sliding-window rate limiter, body size caps, and HTTP timeouts. The built-in HTML inspector at `/` uses relative URLs only.
+   - **MCP stdio Server (`src/mcp/server.js`)**: JSON-RPC 2.0 server exposing exactly **23** `bedrock_*` tools directly to coding agents (serialized stdin request queue, optional `plugins: [...]` opt-in gate).
