@@ -1,0 +1,15 @@
+[package]
+name = "bedrock-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Zero-dependency Rust accelerator for bedrock-bb compute-heavy hot paths (visible bounds, UV shelf packing, Molang evaluation, triangulation, validation, and Z-buffered PNG software rendering)."
+
+[[bin]]
+name = "bedrock-core"
+path = "src/main.rs"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1

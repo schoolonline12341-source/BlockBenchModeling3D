@@ -1,0 +1,86 @@
+name: Rust Core CI & Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  pull_request:
+    paths:
+      - 'rust/**'
+      - '.github/workflows/rust-release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-test-rust:
+    name: Build & Verify (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            bin: bedrock-core
+            artifact: bedrock-core-linux-x86_64
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            bin: bedrock-core
+            artifact: bedrock-core-macos-arm64
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            bin: bedrock-core.exe
+            artifact: bedrock-core-windows-x86_64.exe
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Run Rust unit tests
+        run: cargo test --manifest-path rust/bedrock-core/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --manifest-path rust/bedrock-core/Cargo.toml --target ${{ matrix.target }}
+
+      - name: Stage binary for Node bridge & benchmark
+        shell: bash
+        run: |
+          mkdir -p rust/bedrock-core/target/release
+          cp "rust/bedrock-core/target/${{ matrix.target }}/release/${{ matrix.bin }}" "rust/bedrock-core/target/release/${{ matrix.bin }}"
+          cp "rust/bedrock-core/target/${{ matrix.target }}/release/${{ matrix.bin }}" "${{ matrix.artifact }}"
+
+      - name: Run Node.js test suite
+        run: npm test
+
+      - name: Benchmark Node.js vs Rust accelerator
+        run: npm run bench
+
+      - name: Upload compiled binary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: ${{ matrix.artifact }}
+
+  publish-release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: build-test-rust
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          merge-multiple: true
+          path: dist-bins
+
+      - name: Publish pre-built binaries to GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist-bins/*
