@@ -551,7 +551,9 @@ export function compileBedrockGeometry(project, opts = {}) {
   if (bones.length > 0) {
     entityModel.bones = bones;
   }
-  const includeDisplay = project.format === 'bedrock_block' || Boolean(opts.include_display_transforms);
+  const includeDisplay = opts.include_item_display_transforms === false
+    ? false
+    : (project.format === 'bedrock_block' || Boolean(opts.include_display_transforms || opts.include_item_display_transforms));
   if (includeDisplay && project.display_transforms && Object.keys(project.display_transforms).length > 0) {
     entityModel.item_display_transforms = structuredClone(project.display_transforms);
   }

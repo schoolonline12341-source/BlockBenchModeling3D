@@ -58,6 +58,78 @@ export function computeBoxUVRects(cube, allowFloat = false) {
 }
 
 /**
+ * Bake a cube's current Box UV layout into its 6 per-face UV entries and set `cube.box_uv = false`.
+ * Preserves existing `material_instance` values and does not pre-flip `up`/`down` UV signs.
+ */
+export function bakeBoxUVIntoFaces(cube) {
+  const r = computeBoxUVRects(cube, false);
+  const faces = {};
+  for (const fn of FACE_NAMES) {
+    faces[fn] = {
+      uv: [r[fn][0], r[fn][1]],
+      uv_size: [r[fn][2] - r[fn][0], r[fn][3] - r[fn][1]],
+      rotation: 0,
+      material_instance: cube.faces?.[fn]?.material_instance ?? null,
+      enabled: true,
+    };
+  }
+  cube.faces = faces;
+  cube.box_uv = false;
+  return cube;
+}
+
+/**
+ * Spread RGB from nearby UV island texels (alpha >= 16) into transparent gutter texels (alpha === 0)
+ * without modifying alpha on any pixel or chain-donating beyond `radius`.
+ */
+export function dilateTextureGutters(texObj, islandMask = null, radius = 4) {
+  const w = Math.floor(Number(texObj?.width));
+  const h = Math.floor(Number(texObj?.height));
+  if (!(w > 0 && h > 0) || !texObj?.rgba || texObj.rgba.length < w * h * 4) {
+    throw new Error('dilateTextureGutters: invalid texture object');
+  }
+  const r = Math.max(0, Math.floor(Number(radius) || 0));
+  if (r === 0) return texObj;
+
+  const rgba = texObj.rgba;
+  const before = rgba.slice();
+  const isSrc = (i) => (islandMask ? islandMask[i] === 1 : before[i * 4 + 3] >= 16);
+
+  const offsets = [];
+  for (let dy = -r; dy <= r; dy++) {
+    for (let dx = -r; dx <= r; dx++) {
+      if (dx === 0 && dy === 0) continue;
+      offsets.push([dx, dy, dx * dx + dy * dy]);
+    }
+  }
+  offsets.sort((a, b) => (a[2] - b[2]) || (a[1] - b[1]) || (a[0] - b[0]));
+
+  const jobs = [];
+  for (let y = 0; y < h; y++) {
+    for (let x = 0; x < w; x++) {
+      const i = y * w + x;
+      if (isSrc(i) || before[i * 4 + 3] !== 0) continue;
+      for (const [dx, dy] of offsets) {
+        const nx = x + dx;
+        const ny = y + dy;
+        if (nx < 0 || nx >= w || ny < 0 || ny >= h) continue;
+        const ni = ny * w + nx;
+        if (isSrc(ni) && before[ni * 4 + 3] >= 16) {
+          jobs.push([i * 4, before[ni * 4], before[ni * 4 + 1], before[ni * 4 + 2]]);
+          break;
+        }
+      }
+    }
+  }
+  for (const [off, cr, cg, cb] of jobs) {
+    rgba[off] = cr;
+    rgba[off + 1] = cg;
+    rgba[off + 2] = cb;
+  }
+  return texObj;
+}
+
+/**
  * Compute Box UV island footprint [width, height].
  */
 export function getBoxUVFootprint(cube, allowFloat = false) {
@@ -309,6 +381,31 @@ export function packUVAtlas(project, opts = {}) {
       }
     }
     remappedTexture = { width: dstW, height: dstH, rgba: dstRgba };
+    const gutterRadius = Math.min(8, Math.max(0, Math.floor(Number(opts.gutter_dilation) || 0)));
+    if (gutterRadius > 0) {
+      const islandMask = new Uint8Array(dstW * dstH);
+      const markRect = (rx, ry, rw, rh) => {
+        const x0 = Math.min(rx, rx + rw);
+        const x1 = Math.max(rx, rx + rw);
+        const y0 = Math.min(ry, ry + rh);
+        const y1 = Math.max(ry, ry + rh);
+        const xs = Math.max(0, Math.min(dstW - 1, Math.floor(x0 * scaleX)));
+        const xe = Math.max(0, Math.min(dstW, Math.ceil(x1 * scaleX)));
+        const ys = Math.max(0, Math.min(dstH - 1, Math.floor(y0 * scaleY)));
+        const ye = Math.max(0, Math.min(dstH, Math.ceil(y1 * scaleY)));
+        for (let py = ys; py < ye; py++) {
+          for (let px = xs; px < xe; px++) islandMask[py * dstW + px] = 1;
+        }
+      };
+      for (const m of mappings) {
+        if (m.uv_offset && m.size) {
+          markRect(m.uv_offset[0], m.uv_offset[1], m.size[0], m.size[1]);
+        } else if (m.uv && m.uv_size) {
+          markRect(m.uv[0], m.uv[1], m.uv_size[0], m.uv_size[1]);
+        }
+      }
+      dilateTextureGutters(remappedTexture, islandMask, gutterRadius);
+    }
     if (embeddedTexEntry) {
       const png = encodePNG(dstW, dstH, dstRgba);
       embeddedTexEntry.width = dstW;

@@ -2,35 +2,44 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import { parseBedrockGeometry, compileBedrockGeometry, mergeIntoBedrockFile, listGeometries } from '../src/core/codecs/bedrock.js';
 import { parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from '../src/core/codecs/bedrock-old.js';
+import { isClientEntity, listClientEntityAnimationRefs, listClientEntityRenderControllers, parseClientEntity, validateClientEntityLinks } from '../src/core/codecs/client-entity.js';
 import { parseBedrockAnimations, compileBedrockAnimations, bezierEasedT, resolveAnimationByName, sampleAnimationPose, sampleAnimationStack } from '../src/core/codecs/animation.js';
 import { buildPreviewEnv } from '../src/core/preview-env.js';
-import { computeBoneWorldMatrices, m4TransformDir } from '../src/core/math.js';
-import { createProject } from '../src/core/model.js';
+import { computeBoneWorldMatrices, m4TransformDir, m4TransformPoint, roundNum } from '../src/core/math.js';
+import { createBone, createCube, createProject, getCubeSize } from '../src/core/model.js';
 import { isRustAcceleratorAvailable, runRustAccelSafe } from '../src/core/rust-bridge.js';
 import { parseAnimationControllers, compileAnimationControllers } from '../src/core/codecs/animation-controller.js';
 import { parseVoxelShape, compileVoxelShape } from '../src/core/codecs/voxel-shape.js';
 import { parseBBModel, compileBBModel, attachEmbeddedTexturePNG, extractEmbeddedTexturePNG } from '../src/core/codecs/bbmodel.js';
 import { exportOBJ, exportSTL, exportGLTF, generateMTL, triangulateProject } from '../src/core/codecs/exporters.js';
 import { evalMolang, evalMolangScript, validateMolang, invertMolang } from '../src/core/molang.js';
-import { computeBoxUVRects, packUVAtlas, generateTemplateTexture, findBoxUVOverlaps } from '../src/core/uv.js';
+import { bakeBoxUVIntoFaces, computeBoxUVRects, dilateTextureGutters, packUVAtlas, generateTemplateTexture, findBoxUVOverlaps } from '../src/core/uv.js';
 import { decodePNG, encodePNG } from '../src/core/png.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../src/core/renderer.js';
 import { validateProject } from '../src/core/validator.js';
 import { createPresetProject, applyProjectOp, applyAnimationOp, buildBedrockPackArtifacts, parseAnyBedrockJSON, serializeProjectForPath, diffProjects, ProjectHistory } from '../src/core/ops.js';
 import { parseJSONWithComments } from '../src/core/json-safe.js';
-import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
+import { createTexture, describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
+import { stitchTextures } from '../src/core/texture-stitch.js';
+import { optimizeFaces } from '../src/core/optimize.js';
+import { bakeAnimation, extractRootMotion } from '../src/core/bake.js';
+import { EASINGS } from '../src/core/easing.js';
+import { bakeTwoBoneIK, solveTwoBoneAngles } from '../src/core/ik.js';
+import { parseVox, voxToProject } from '../src/core/vox.js';
+import { indexResourcePack } from '../src/core/rp-index.js';
 import { applyShapeBuilder } from '../src/core/shapes.js';
 import { getCapabilities } from '../src/core/capabilities.js';
 import { createBedrockServer } from '../src/server/http-server.js';
 import { resolveJailedPath, isHostAllowed } from '../src/server/security.js';
 
-const ROOT = resolve(import.meta.dirname, '..');
+const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
 const CLI = join(ROOT, 'bin/bedrock-bb.js');
 const BOT_GEO = JSON.parse(readFileSync(join(ROOT, 'examples/guardian_bot.geo.json'), 'utf8'));
 const BOT_ANIM = JSON.parse(readFileSync(join(ROOT, 'examples/guardian_bot.animation.json'), 'utf8'));
@@ -1230,7 +1239,7 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
   // F20 + F22 CLI smoke: strict --anim-name fails clearly; `engine` reports node honestly
   const eng = JSON.parse(execFileSync(process.execPath, [CLI, 'engine'], { encoding: 'utf8' }));
   assert.equal(eng.engine, 'node');
-  assert.equal(eng.version, '1.5.0');
+  assert.equal(eng.version, '1.6.0');
   assert.equal(eng.rust_accelerator_active, false);
   const tmpOut = join(tmpdir(), `bb-bad-anim-${Date.now()}.png`);
   assert.throws(() => {
@@ -1546,4 +1555,502 @@ test('v1.5: F3/F4/F5/F6/F8/F10/F11/F12/F13/F14/F15/F16/F17/F18/F19/F20/F21/F22/I
   assert.deepEqual(stacked.pose.arm.position, [-2, 0, 0]);
   assert.deepEqual(sampleAnimationStack([{ animation: stAnims[0], weight: 0 }], 0).pose, {});
 });
+
+test('v1.6 §7.4A: stitchTextures linear UV remap, Box UV bake, negative uv_size, and pixel agreement', () => {
+  const mkSolid = (w, h, [r, g, b, a]) => {
+    const rgba = new Uint8Array(w * h * 4);
+    for (let i = 0; i < w * h; i++) { rgba[i * 4] = r; rgba[i * 4 + 1] = g; rgba[i * 4 + 2] = b; rgba[i * 4 + 3] = a; }
+    return { width: w, height: h, rgba };
+  };
+  const mkStitchCase = () => {
+    const pr = createProject({ identifier: 'stitch_demo', format: 'bedrock', texture_width: 64, texture_height: 64 });
+    pr.bones.push(createBone({ name: 'body' }));
+    const c1 = createCube({ name: 'b1', bone: 'body', from: [0, 0, 0], to: [4, 4, 4], box_uv: false });
+    c1.faces.north = { uv: [10, 12], uv_size: [8, 6], rotation: 0, enabled: true };
+    const c2 = createCube({ name: 'b2', bone: 'body', from: [10, 0, 0], to: [14, 4, 4], box_uv: false });
+    c2.faces.south = { uv: [30, 8], uv_size: [-8, 6], rotation: 90, enabled: true };
+    const c3 = createCube({ name: 'b3', bone: 'body', from: [20, 0, 0], to: [24, 4, 4], box_uv: true, uv_offset: [4, 2] });
+    const pre = computeBoxUVRects(c3, false);
+    pr.cubes.push(c1, c2, c3);
+    return { pr, c1, c2, c3, pre };
+  };
+
+  const runA = mkStitchCase();
+  const resultA = stitchTextures(runA.pr, [
+    { id: 'red64', source: mkSolid(64, 64, [255, 0, 0, 255]), cubes: ['b1', 'b3'] },
+    { id: 'blue16', source: mkSolid(16, 16, [0, 0, 255, 255]), cubes: ['b2'] },
+  ]);
+  assert.equal(resultA.texture.width, runA.pr.texture_width);
+  assert.equal(resultA.texture.height, runA.pr.texture_height);
+  assert.equal(resultA.placements.length, 2);
+  assert.equal(resultA.texture.rgba.length, resultA.atlasWidth * resultA.atlasHeight * 4);
+  assert.equal(runA.c1.box_uv, false);
+  assert.equal(runA.c2.box_uv, false);
+  assert.equal(runA.c3.box_uv, false);
+  assert.equal(runA.c2.faces.south.rotation, 90);
+  assert.ok(runA.c2.faces.south.uv_size[0] < 0);
+  const plRed = resultA.placements.find((pl) => pl.id === 'red64');
+  assert.deepEqual(runA.c1.faces.north.uv, [plRed.dx + 10, plRed.dy + 12]);
+  assert.deepEqual(runA.c1.faces.north.uv_size, [8, 6]);
+  assert.deepEqual(runA.c3.faces.north.uv, [roundNum(plRed.dx + runA.pre.north[0], 6), roundNum(plRed.dy + runA.pre.north[1], 6)]);
+  const offPx = ((plRed.dy + 1) * resultA.atlasWidth + (plRed.dx + 1)) * 4;
+  assert.deepEqual([resultA.texture.rgba[offPx], resultA.texture.rgba[offPx + 1], resultA.texture.rgba[offPx + 2], resultA.texture.rgba[offPx + 3]], [255, 0, 0, 255]);
+
+  const gradSrc = (() => {
+    const rgba = new Uint8Array(64 * 64 * 4);
+    for (let y = 0; y < 64; y++) {
+      for (let x = 0; x < 64; x++) {
+        const o = (y * 64 + x) * 4;
+        rgba[o] = x; rgba[o + 1] = y; rgba[o + 2] = 0; rgba[o + 3] = 255;
+      }
+    }
+    return { width: 64, height: 64, rgba };
+  })();
+  const runC = mkStitchCase();
+  const resC = stitchTextures(runC.pr, [{ id: 'subg', source: gradSrc, cubes: ['b1'], uv_region: { uv: [8, 8], uv_size: [32, 32] }, scale: 2 }]);
+  const plCg = resC.placements[0];
+  assert.deepEqual(runC.c1.faces.north.uv, [plCg.dx + 8, plCg.dy + 16]);
+  const co = (Math.floor(runC.c1.faces.north.uv[1]) * resC.atlasWidth + Math.floor(runC.c1.faces.north.uv[0])) * 4;
+  assert.deepEqual([resC.texture.rgba[co], resC.texture.rgba[co + 1], resC.texture.rgba[co + 2], resC.texture.rgba[co + 3]], [10, 12, 0, 255]);
+
+  // Rollback check on unmatched cube token
+  const runBad = mkStitchCase();
+  const snap = JSON.stringify(runBad.pr.cubes);
+  assert.throws(() => stitchTextures(runBad.pr, [{ id: 'bad', source: mkSolid(16, 16, [1, 2, 3, 255]), cubes: ['missing'] }]), /missing/);
+  assert.equal(JSON.stringify(runBad.pr.cubes), snap);
+});
+
+test('v1.6 §7.4B: dilateTextureGutters preserves alpha and packUVAtlas gutter_dilation default 0 is identical', () => {
+  const tex = createTexture(32, 32, [0, 0, 0, 0]);
+  const islandMask = new Uint8Array(32 * 32);
+  for (let y = 4; y <= 13; y++) {
+    for (let x = 4; x <= 13; x++) {
+      const o = (y * 32 + x) * 4;
+      tex.rgba[o] = 200; tex.rgba[o + 1] = 80; tex.rgba[o + 2] = 40; tex.rgba[o + 3] = 255;
+      islandMask[y * 32 + x] = 1;
+    }
+  }
+  const before = tex.rgba.slice();
+  assert.equal(dilateTextureGutters(tex, islandMask, 4), tex);
+  for (let i = 0; i < 1024; i++) assert.equal(tex.rgba[i * 4 + 3], before[i * 4 + 3]);
+  for (const [x, y] of [[3, 6], [5, 3], [14, 10]]) {
+    const o = (y * 32 + x) * 4;
+    assert.deepEqual([tex.rgba[o], tex.rgba[o + 1], tex.rgba[o + 2]], [200, 80, 40]);
+    assert.equal(tex.rgba[o + 3], 0);
+  }
+  const far = (31 * 32) * 4;
+  assert.deepEqual([tex.rgba[far], tex.rgba[far + 1], tex.rgba[far + 2]], [0, 0, 0]);
+
+  const mkPackCase = () => {
+    const pr = createProject({ identifier: 'gd_pack', format: 'bedrock', texture_width: 32, texture_height: 32 });
+    pr.bones.push(createBone({ name: 'body' }));
+    pr.cubes.push(createCube({ name: 'gc1', bone: 'body', from: [0, 0, 0], to: [4, 4, 4], box_uv: true, uv_offset: [0, 0] }));
+    const st = createTexture(32, 32, [120, 160, 220, 255]);
+    return { pr, st };
+  };
+  const a = mkPackCase();
+  const b = mkPackCase();
+  const pA = packUVAtlas(a.pr, { mode: 'box_uv', texture: a.st, padding: 2 });
+  const pB = packUVAtlas(b.pr, { mode: 'box_uv', texture: b.st, padding: 2, gutter_dilation: 0 });
+  assert.deepEqual(Array.from(pA.texture.rgba), Array.from(pB.texture.rgba));
+  assert.ok(packUVAtlas(createPresetProject('humanoid', 'nonthrowing_uv')).mode);
+});
+
+test('v1.6 §7.5A: optimizeFaces same-bone full-coverage union culling and box_uv opt-in', () => {
+  const mkP = () => {
+    const p = createProject({ identifier: 'opt_test', format: 'bedrock', texture_width: 64, texture_height: 64 });
+    for (const bn of ['body', 'bA', 'armL', 'armR']) p.bones.push(createBone({ name: bn }));
+    return p;
+  };
+  const addC = (p, name, bone, from, to, boxUV = false) => {
+    const c = createCube({ name, bone, from, to, box_uv: boxUV });
+    p.cubes.push(c);
+    return c;
+  };
+
+  const pa = mkP();
+  const c1 = addC(pa, 'c1', 'body', [0, 0, 0], [4, 4, 4]);
+  const c2 = addC(pa, 'c2', 'body', [4, 0, 0], [8, 4, 4]);
+  const triBefore = triangulateProject(pa).length;
+  const ra = optimizeFaces(pa);
+  assert.equal(ra.faces_disabled, 2);
+  assert.equal(c1.faces.east.enabled, false);
+  assert.equal(c2.faces.west.enabled, false);
+  assert.equal(c1.faces.west.enabled, true);
+  assert.equal(triangulateProject(pa).length, triBefore - 4);
+
+  const pb = mkP();
+  const c3 = addC(pb, 'c3', 'bA', [0, 0, 0], [4, 4, 4]);
+  const c4 = addC(pb, 'c4', 'bA', [4, 0, 0], [8, 2, 4]);
+  assert.equal(optimizeFaces(pb).faces_disabled, 1);
+  assert.equal(c3.faces.east.enabled, true);
+  assert.equal(c4.faces.west.enabled, false);
+
+  const pc = mkP();
+  const cA = addC(pc, 'cA', 'body', [-4, 0, 0], [0, 4, 4]);
+  addC(pc, 'n1', 'body', [-8, 0, 0], [-4, 4, 2]);
+  addC(pc, 'n2', 'body', [-8, 0, 2], [-4, 4, 4]);
+  optimizeFaces(pc);
+  assert.equal(cA.faces.west.enabled, false);
+  assert.equal(cA.faces.east.enabled, true);
+
+  const pd = mkP();
+  addC(pd, 'cL', 'armL', [-4, 0, 0], [0, 4, 4]);
+  addC(pd, 'cR', 'armR', [0, 0, 0], [4, 4, 4]);
+  assert.equal(optimizeFaces(pd).faces_disabled, 0);
+
+  const pe = mkP();
+  const cb1 = addC(pe, 'cb1', 'body', [0, 0, 0], [4, 4, 4], true);
+  const cb2 = addC(pe, 'cb2', 'body', [4, 0, 0], [8, 4, 4], true);
+  assert.equal(optimizeFaces(pe).faces_disabled, 0);
+  assert.equal(cb1.box_uv, true);
+  optimizeFaces(pe, { convert_box_uv: true });
+  assert.equal(cb1.box_uv, false);
+  assert.equal(cb1.faces.east.enabled, false);
+  assert.equal(cb2.faces.west.enabled, false);
+});
+
+test('v1.6 §7.5B/C: snap_to_grid thickness guard + rename_bones atomic swap and rollback', () => {
+  const p = createProject({ identifier: 'snap_test', format: 'bedrock' });
+  const c = createCube({ name: 'thin', from: [0.1, 0, 0], to: [0.3, 2.3, 4.0], box_uv: false });
+  c.origin = [0.35, 1.15, 2];
+  p.cubes.push(c);
+  const res = applyProjectOp(p, { type: 'snap_to_grid', grid: 1 });
+  assert.deepEqual(c.from, [0, 0, 0]);
+  assert.deepEqual(c.to, [1, 2, 4]);
+  assert.equal(res.bumped_thickness_count, 1);
+  assert.equal(res.snapped_cubes, 1);
+  assert.deepEqual(c.origin, [0.35, 1.15, 2]);
+  const beforeCube = JSON.stringify(c);
+  assert.throws(() => applyProjectOp(p, { type: 'snap_to_grid', grid: 0 }), /grid must be a positive/);
+  assert.equal(JSON.stringify(c), beforeCube);
+
+  const p2 = createProject({ identifier: 'snap_flat', format: 'bedrock' });
+  const c2 = createCube({ name: 'thin2', from: [0.1, 0, 0], to: [0.3, 2.3, 4.0], box_uv: false });
+  p2.cubes.push(c2);
+  applyProjectOp(p2, { type: 'snap_to_grid', grid: 1, allow_flat: true });
+  assert.equal(c2.from[0], 0);
+  assert.equal(c2.to[0], 0);
+
+  // Atomic swap via rename_bones
+  const pr = createProject({ identifier: 'ren_test', format: 'bedrock' });
+  const body = createBone({ name: 'body' });
+  const armL = createBone({ name: 'armL', parent: 'body' });
+  const armR = createBone({ name: 'armR', parent: 'body' });
+  const armLWing = createBone({ name: 'armLWing', parent: 'armL' });
+  pr.bones.push(body, armL, armR, armLWing);
+  const rc = createCube({ name: 'c1', bone: 'armL', from: [0, 0, 0], to: [2, 2, 2] });
+  pr.cubes.push(rc);
+  pr.locators.push({ name: 'loc1', bone: 'armL', position: [0, 0, 0], rotation: [0, 0, 0] });
+  pr.null_objects.push({ name: 'no1', bone: 'armL', position: [0, 0, 0], rotation: [0, 0, 0] });
+  pr.texture_meshes.push({ name: 'tm1', bone: 'armL' });
+  pr.animations.push({
+    name: 'animation.test_rename',
+    length: 1,
+    length_explicit: true,
+    loop: 'once',
+    bones: {
+      armL: { rotation_global: false, channels: { rotation: [{ time: 0, pre: [1, 2, 3], post: [1, 2, 3], interpolation: 'linear' }] } },
+      armR: { rotation_global: false, channels: { rotation: [{ time: 0, pre: [7, 8, 9], post: [7, 8, 9], interpolation: 'linear' }] } },
+    },
+  });
+  const renRes = applyProjectOp(pr, { type: 'rename_bones', renames: { armL: 'armR', armR: 'armL' } });
+  assert.equal(renRes.renamed_bones, 2);
+  assert.deepEqual(renRes.mapping, { armL: 'armR', armR: 'armL' });
+  assert.equal(armL.name, 'armR');
+  assert.equal(armR.name, 'armL');
+  assert.equal(armLWing.parent, 'armR');
+  assert.equal(rc.bone, 'armR');
+  assert.equal(pr.locators[0].bone, 'armR');
+  assert.equal(pr.null_objects[0].bone, 'armR');
+  assert.equal(pr.texture_meshes[0].bone, 'armR');
+  assert.deepEqual(pr.animations[0].bones.armR.channels.rotation[0].post, [1, 2, 3]);
+  assert.deepEqual(pr.animations[0].bones.armL.channels.rotation[0].post, [7, 8, 9]);
+
+  const p3 = createProject({ identifier: 'ren_bad', format: 'bedrock' });
+  p3.bones.push(createBone({ name: 'armL' }), createBone({ name: 'body' }));
+  const snapP3 = JSON.stringify(p3);
+  assert.throws(() => applyProjectOp(p3, { type: 'rename_bones', renames: { armL: 'Body' } }));
+  assert.equal(JSON.stringify(p3), snapP3);
+});
+
+test('v1.6 §7.6: bakeAnimation, 20 EASINGS, apply_easing, IK solver, and extractRootMotion', () => {
+  const project = createProject({ identifier: 'bake_test', format: 'bedrock' });
+  project.bones.push(createBone({ name: 'head' }));
+  const anim = {
+    name: 'animation.src_move',
+    length: 2,
+    length_explicit: true,
+    loop: 'loop',
+    bones: {
+      head: {
+        rotation_global: false,
+        channels: {
+          rotation: [
+            { time: 0, pre: [0, 0, 0], post: [0, 0, 0], interpolation: 'linear' },
+            { time: 1, pre: [60, 20, 0], post: [60, 20, 0], interpolation: 'linear' },
+            { time: 2, pre: [0, 0, 0], post: [0, 0, 0], interpolation: 'linear' },
+          ],
+        },
+      },
+    },
+  };
+  project.animations.push(anim);
+  const { animation: baked } = bakeAnimation(project, { animation: anim, fps: 20, name: 'animation.baked_move' });
+  assert.equal(baked.bones.head.channels.rotation.length, 41);
+  for (const t of [0, 0.05, 0.25, 0.5, 1.0]) {
+    const rb = sampleAnimationPose(baked, t, {}).pose.head.rotation;
+    const rs = sampleAnimationPose(anim, t, {}).pose.head.rotation;
+    for (let i = 0; i < 3; i++) assert.ok(Math.abs(rb[i] - rs[i]) < 1e-4);
+  }
+  const compiled = JSON.stringify(compileBedrockAnimations([baked]));
+  assert.ok(!compiled.includes('bezier'));
+  assert.ok(!compiled.includes('lerp_mode'));
+
+  assert.equal(Object.keys(EASINGS).length, 20);
+  for (const fn of Object.values(EASINGS)) {
+    assert.ok(Math.abs(fn(0)) < 1e-6);
+    assert.ok(Math.abs(fn(1) - 1) < 1e-6);
+    for (let i = 0; i <= 20; i++) assert.ok(Number.isFinite(fn(i / 20)));
+  }
+
+  const easeRes = applyProjectOp(project, { type: 'apply_easing', animation: 'src_move', easing: 'out_quad', fps: 10 });
+  assert.ok(easeRes.keys_inserted > 0);
+
+  // Two-bone IK solver & reach check
+  const rFar = solveTwoBoneAngles(5, 5, 100);
+  assert.equal(rFar.reachable, false);
+  assert.ok(Number.isFinite(rFar.kneeInteriorRad) && Number.isFinite(rFar.rootOffsetRad));
+  const rZero = solveTwoBoneAngles(5, 5, 0);
+  assert.equal(rZero.reachable, true);
+  assert.ok(Number.isFinite(rZero.kneeInteriorRad) && Number.isFinite(rZero.rootOffsetRad));
+  assert.throws(() => solveTwoBoneAngles(0, 5, 3), /positive segment lengths/);
+
+  const ikProj = createProject({ identifier: 'ik_test', format: 'bedrock' });
+  ikProj.bones.push(createBone({ name: 'root', origin: [0, 0, 0] }));
+  ikProj.bones.push(createBone({ name: 'upper', origin: [0, 20, 0], parent: 'root' }));
+  ikProj.bones.push(createBone({ name: 'lower', origin: [0, 12, 0], parent: 'upper' }));
+  const target = [0, 8, -5];
+  const { poseAtTime } = bakeTwoBoneIK(ikProj, { upperBone: 'upper', lowerBone: 'lower', target, limbLength1: 8, limbLength2: 8, tipOffset: [0, -8, 0], hingeAxis: 'x', poleDir: [0, 0, -1] });
+  const basePose = {};
+  const solved = poseAtTime(0, basePose);
+  const tip = m4TransformPoint(computeBoneWorldMatrices(ikProj, solved).get('lower'), [0, 4, 0]);
+  assert.ok(Math.hypot(tip[0] - target[0], tip[1] - target[1], tip[2] - target[2]) < 1.0);
+  assert.deepEqual(basePose, {});
+
+  // Root motion extraction
+  const rmProj = createProject({ identifier: 'rm_test', format: 'bedrock' });
+  rmProj.bones.push(createBone({ name: 'root', origin: [0, 0, 0] }));
+  rmProj.bones.push(createBone({ name: 'body', origin: [0, 10, 0], parent: 'root' }));
+  const rmAnim = {
+    name: 'animation.rm_src',
+    length: 2,
+    length_explicit: true,
+    loop: 'once',
+    bones: {
+      body: {
+        rotation_global: false,
+        channels: {
+          position: [
+            { time: 0, pre: [0, 0, 0], post: [0, 0, 0], interpolation: 'linear' },
+            { time: 2, pre: [8, 2, 6], post: [8, 2, 6], interpolation: 'linear' },
+          ],
+        },
+      },
+    },
+  };
+  const rmHook = extractRootMotion(rmProj, { animation: rmAnim, rootBone: 'root', driverBone: 'body' });
+  const rmMid = rmHook.poseAtTime(1, sampleAnimationPose(rmAnim, 1, {}).pose);
+  assert.deepEqual(rmMid.root.position, [4, 0, 3]);
+  assert.deepEqual(rmMid.body.position, [0, 1, 0]);
+  const rmBaked = bakeAnimation(rmProj, { animation: rmAnim, name: 'animation.rootmoved', poseAtTime: rmHook.poseAtTime, fps: 20 });
+  assert.ok(rmBaked.animation.bones.root.channels.position.length > 2);
+});
+
+test('v1.6 §7.7: preview overlays (seatPosition, reference, treadmillOffset) draw visibly and never leak', () => {
+  const p = createProject({ identifier: 'ref_main', format: 'bedrock' });
+  p.bones.push(createBone({ name: 'body' }));
+  p.cubes.push(createCube({ name: 'c1', bone: 'body', from: [-2, 0, -2], to: [2, 4, 2], box_uv: false }));
+  p.locators.push({ name: 'seat', bone: 'body', position: [2, 10, 0], rotation: [0, 0, 0] });
+  const refP = createProject({ identifier: 'ref_model', format: 'bedrock' });
+  refP.bones.push(createBone({ name: 'ref_body' }));
+  refP.cubes.push(createCube({ name: 'rc1', bone: 'ref_body', from: [0, 0, 0], to: [4, 4, 4], box_uv: false }));
+
+  const geoBefore = JSON.stringify(compileBedrockGeometry(p));
+  const objBefore = exportOBJ(p);
+  const refGeoBefore = JSON.stringify(compileBedrockGeometry(refP));
+
+  const r0 = renderProjectPNG(p, { width: 256, height: 256, grid: true });
+  const r1 = renderProjectPNG(p, { width: 256, height: 256, grid: true, seatPosition: 'seat', showLocators: false });
+  assert.ok(!r0.png.equals(r1.png));
+  assert.equal(r1.triangles, r0.triangles);
+  assert.throws(() => renderProjectPNG(p, { width: 64, height: 64, seatPosition: 'missing_seat' }), /Seat locator.*not found/);
+
+  const countPureRed = (img) => {
+    let n = 0;
+    for (let i = 0; i < img.width * img.height; i++) {
+      if (img.rgba[i * 4 + 1] === 0 && img.rgba[i * 4 + 2] === 0 && img.rgba[i * 4] > 50) n++;
+    }
+    return n;
+  };
+  const rRef = renderProjectPNG(p, { width: 256, height: 256, grid: false, reference: { project: refP, offset: [24, 0, 0], tint: [255, 0, 0, 255] } });
+  assert.ok(countPureRed(rRef) >= 20);
+  assert.equal(rRef.triangles, r0.triangles);
+  assert.ok(rRef.reference_triangles > 0);
+
+  const rSolid = renderProjectPNG(p, {
+    width: 256,
+    height: 256,
+    mode: 'textured',
+    texture: { width: 16, height: 16, rgba: new Uint8Array(16 * 16 * 4) },
+    grid: false,
+    reference: { project: refP, offset: [24, 0, 0], tint: [255, 0, 0, 255] },
+  });
+  assert.ok(countPureRed(rSolid) >= 20);
+
+  const rTread = renderProjectPNG(p, { width: 256, height: 256, grid: true, treadmillOffset: 1.3 });
+  assert.ok(!rTread.png.equals(r0.png));
+  assert.equal(rTread.triangles, r0.triangles);
+
+  assert.equal(JSON.stringify(compileBedrockGeometry(p)), geoBefore);
+  assert.equal(exportOBJ(p), objBefore);
+  assert.equal(JSON.stringify(compileBedrockGeometry(refP)), refGeoBefore);
+});
+
+test('v1.6 §7.8A: parseVox + greedy merge + Box UV packUVAtlas + flat fill_cube painting', () => {
+  const chunk = (id, contentBuf, childrenBuf = Buffer.alloc(0)) => {
+    const b = Buffer.alloc(12 + contentBuf.length + childrenBuf.length);
+    b.write(id, 0, 4, 'ascii');
+    b.writeUInt32LE(contentBuf.length, 4);
+    b.writeUInt32LE(childrenBuf.length, 8);
+    contentBuf.copy(b, 12);
+    childrenBuf.copy(b, 12 + contentBuf.length);
+    return b;
+  };
+  const sizeContent = Buffer.alloc(12);
+  sizeContent.writeInt32LE(4, 0); sizeContent.writeInt32LE(4, 4); sizeContent.writeInt32LE(3, 8);
+  const xyzContent = Buffer.alloc(4 + 4 * 4);
+  xyzContent.writeUInt32LE(4, 0);
+  [[0, 0, 0, 1], [1, 0, 0, 1], [2, 0, 0, 1], [0, 0, 1, 2]].forEach(([x, y, z, ci], i) => {
+    xyzContent.writeUInt8(x, 4 + i * 4);
+    xyzContent.writeUInt8(y, 4 + i * 4 + 1);
+    xyzContent.writeUInt8(z, 4 + i * 4 + 2);
+    xyzContent.writeUInt8(ci, 4 + i * 4 + 3);
+  });
+  const rgbaContent = Buffer.alloc(1024);
+  rgbaContent.set([10, 200, 30, 255], 0);
+  rgbaContent.set([200, 20, 220, 255], 4);
+  const verBuf = Buffer.alloc(4);
+  verBuf.writeUInt32LE(150, 0);
+  const fullBuf = Buffer.concat([
+    Buffer.from('VOX ', 'ascii'),
+    verBuf,
+    chunk('MAIN', Buffer.alloc(0), Buffer.concat([chunk('SIZE', sizeContent), chunk('XYZI', xyzContent), chunk('RGBA', rgbaContent)])),
+  ]);
+
+  const parsed = parseVox(fullBuf);
+  assert.equal(parsed.voxels.length, 4);
+  assert.deepEqual(parsed.voxels.find((v) => v.colorIndex === 1).color, [10, 200, 30, 255]);
+  const badMagic = Buffer.from(fullBuf); badMagic.writeUInt8(0x58, 0);
+  assert.throws(() => parseVox(badMagic), /MagicaVoxel/);
+
+  const { project, texture } = voxToProject(parsed, { name: 'vox_test' });
+  assert.equal(project.cubes.length, 2);
+  assert.deepEqual(project.cubes.map((c) => getCubeSize(c, false).reduce((a, b) => a * b, 1)).sort((a, b) => a - b), [1, 3]);
+  let c1Count = 0; let c2Count = 0;
+  for (let i = 0; i < texture.width * texture.height; i++) {
+    const o = i * 4;
+    if (texture.rgba[o] === 10 && texture.rgba[o + 1] === 200 && texture.rgba[o + 2] === 30 && texture.rgba[o + 3] === 255) c1Count++;
+    if (texture.rgba[o] === 200 && texture.rgba[o + 1] === 20 && texture.rgba[o + 2] === 220 && texture.rgba[o + 3] === 255) c2Count++;
+  }
+  assert.ok(c1Count >= 6);
+  assert.ok(c2Count >= 1);
+  const geo = compileBedrockGeometry(project);
+  assert.equal(geo['minecraft:geometry'][0].description.identifier, 'geometry.vox_test');
+  const dec = decodePNG(encodePNG(texture.width, texture.height, texture.rgba));
+  assert.equal(dec.width, texture.width);
+});
+
+test('v1.6 §7.3 & §7.8B: client-entity codec/links, indexResourcePack JSONC + determinism, legacy 1.10.0 locators, display gate', () => {
+  const ceJson = {
+    'minecraft:client_entity': {
+      description: {
+        identifier: 'test:mob',
+        geometry: { default: 'geometry.test_a' },
+        textures: { default: 'textures/entity/test.png' },
+        animations: { walk: 'animation.test.walk' },
+        render_controllers: [{ 'controller.render.test': 'q.is_alive' }],
+        scripts: { animate: [{ walk: 'q.modified_move_speed' }], pre_animation: ['v.t = 1;'] },
+      },
+    },
+  };
+  assert.equal(isClientEntity(ceJson), true);
+  const desc = parseClientEntity(ceJson);
+  assert.deepEqual(listClientEntityAnimationRefs(desc), [{ slot: 'walk', condition: 'q.modified_move_speed' }]);
+  assert.deepEqual(listClientEntityRenderControllers(desc), [{ controller: 'controller.render.test', condition: 'q.is_alive' }]);
+  const ceIssues = validateClientEntityLinks(desc, { geometryIds: ['geometry.other'], animationIds: ['animation.other'] }).issues;
+  assert.ok(ceIssues.some((i) => i.check === 'ce_missing_geometry'));
+  assert.ok(ceIssues.some((i) => i.check === 'ce_texture_extension'));
+  assert.ok(ceIssues.some((i) => i.check === 'ce_broken_animation_ref'));
+
+  // Legacy 1.10.0 locator object export vs 1.8.0 plain array
+  const lp = createProject({ identifier: 'leg_loc', format: 'bedrock_old' });
+  lp.bones.push(createBone({ name: 'root' }));
+  lp.locators.push({ name: 'sit', bone: 'root', position: [2, 3, 4], rotation: [0, 45, 0] });
+  const l110 = compileLegacyBedrockGeometry(lp, { format_version: '1.10.0' });
+  assert.ok(typeof l110['geometry.leg_loc'].bones[0].locators.sit === 'object' && !Array.isArray(l110['geometry.leg_loc'].bones[0].locators.sit));
+  const l180 = compileLegacyBedrockGeometry(lp, { format_version: '1.8.0' });
+  assert.ok(Array.isArray(l180['geometry.leg_loc'].bones[0].locators.sit));
+
+  // include_item_display_transforms explicit opt-in & opt-out
+  const entD = createPresetProject('humanoid', 'disp_gate');
+  entD.display_transforms = { gui: { rotation: [0, 45, 0], translation: [0, 0, 0], scale: [1, 1, 1] } };
+  assert.equal(compileBedrockGeometry(entD)['minecraft:geometry'][0].item_display_transforms, undefined);
+  assert.ok(compileBedrockGeometry(entD, { include_item_display_transforms: true })['minecraft:geometry'][0].item_display_transforms.gui);
+  assert.equal(compileBedrockGeometry(entD, { include_item_display_transforms: false })['minecraft:geometry'][0].item_display_transforms, undefined);
+
+  // indexResourcePack on synthetic temp RP
+  const tmp = mkdtempSync(join(tmpdir(), 'bbrp-test-'));
+  try {
+    for (const sub of ['models/entity', 'animations', 'animation_controllers', 'entity', 'render_controllers', 'textures/entity']) {
+      mkdirSync(join(tmp, sub), { recursive: true });
+    }
+    writeFileSync(join(tmp, 'models/entity/multi.geo.json'), JSON.stringify({ format_version: '1.21.0', 'minecraft:geometry': [{ description: { identifier: 'geometry.test_a', texture_width: 16, texture_height: 16 }, bones: [] }, { description: { identifier: 'geometry.test_b', texture_width: 16, texture_height: 16 }, bones: [] }] }, null, 2));
+    writeFileSync(join(tmp, 'models/legacy.geo.json'), JSON.stringify({ format_version: '1.8.0', 'geometry.legacy_thing': { texturewidth: 32, textureheight: 32, bones: [] } }));
+    writeFileSync(join(tmp, 'animations/walk.json'), '// header comment\n' + JSON.stringify({ format_version: '1.8.0', animations: { 'animation.test.walk': { loop: true, animation_length: 1.0 } } }, null, 2) + '\n// trailing\n');
+    writeFileSync(join(tmp, 'entity/test.entity.json'), '// client entity\n' + JSON.stringify({ 'minecraft:client_entity': { description: { identifier: 'test:mob', geometry: { default: 'geometry.test_a' }, textures: { default: 'textures/entity/test' }, animations: { walk: 'animation.test.walk' } } } }));
+    writeFileSync(join(tmp, 'animation_controllers/ac.json'), JSON.stringify({ format_version: '1.10.0', animation_controllers: { 'controller.animation.test': { initial_state: 'default', states: {} } } }));
+    writeFileSync(join(tmp, 'render_controllers/rc.json'), JSON.stringify({ 'minecraft:render_controllers': { 'render_controllers.test': { geometry: 'Geometry.default' } } }));
+    writeFileSync(join(tmp, 'textures/entity/test.png'), encodePNG(2, 2, new Uint8Array(2 * 2 * 4).fill(255)));
+
+    const mBase = indexResourcePack(tmp);
+    assert.equal(mBase.warnings.length, 0);
+    assert.ok(mBase.geometries.some((r) => r.id === 'geometry.test_a' && r.file === 'models/entity/multi.geo.json'));
+    assert.ok(mBase.geometries.some((r) => r.id === 'geometry.test_b'));
+    assert.ok(mBase.geometries.some((r) => r.id === 'geometry.legacy_thing'));
+    assert.ok(mBase.animations.some((r) => r.id === 'animation.test.walk' && r.file === 'animations/walk.json'));
+    assert.ok(mBase.textures.some((t) => t.path === 'textures/entity/test.png' && t.ref === 'textures/entity/test'));
+    assert.ok(!('entity_links' in mBase));
+    const mLinks = indexResourcePack(tmp, { includeLinks: true });
+    assert.ok(mLinks.entity_links.some((el) => el.entity === 'test:mob' && el.geometries.includes('geometry.test_a') && el.textures.includes('textures/entity/test') && el.animations.includes('animation.test.walk')));
+    assert.equal(mBase.counts.geometries, mBase.geometries.length);
+    assert.equal(mBase.counts.animations, mBase.animations.length);
+    assert.equal(mBase.counts.controllers, mBase.controllers.length);
+    assert.equal(mBase.counts.entities, mBase.entities.length);
+    assert.equal(mBase.counts.render_controllers, mBase.render_controllers.length);
+    assert.equal(mBase.counts.textures, mBase.textures.length);
+
+    writeFileSync(join(tmp, 'broken.json'), '{ broken', 'utf8');
+    const m1 = indexResourcePack(tmp);
+    const m2 = indexResourcePack(tmp);
+    assert.equal(JSON.stringify(m1), JSON.stringify(m2));
+    assert.ok(m1.warnings.some((w) => JSON.stringify(w).includes('broken.json')));
+    for (const k of ['geometries', 'animations', 'controllers', 'entities', 'render_controllers', 'textures']) {
+      assert.deepEqual(m1[k], mBase[k]);
+    }
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
 

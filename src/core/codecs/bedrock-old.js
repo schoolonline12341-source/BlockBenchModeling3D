@@ -242,8 +242,22 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
   if (bones.length > 0) geo.bones = bones;
 
   const hasBpr = bones.some((bn) => Array.isArray(bn.bind_pose_rotation));
+  const fv = opts.format_version || (hasBpr ? '1.8.0' : '1.10.0');
+  for (const boneObj of bones) {
+    if (!boneObj.locators) continue;
+    for (const l of locatorsByBone.get(boneObj.name.toLowerCase()) || []) {
+      if (fv !== '1.8.0' && Array.isArray(l.rotation) && !v3AllEqual(l.rotation, 0)) {
+        const entry = {
+          offset: flipPivotX(l.position),
+          rotation: flipRotXY(l.rotation),
+        };
+        if (l.ignore_inherited_scale) entry.ignore_inherited_scale = true;
+        boneObj.locators[l.name] = entry;
+      }
+    }
+  }
   return {
-    format_version: opts.format_version || (hasBpr ? '1.8.0' : '1.10.0'),
+    format_version: fv,
     [`geometry.${project.identifier || 'unknown'}`]: geo,
   };
 }

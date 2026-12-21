@@ -325,6 +325,10 @@ const TOOLS = [
         wireframe: { type: 'boolean' },
         show_locators: { type: 'boolean' },
         locators_xray: { type: 'boolean' },
+        seat_position: { type: 'array', items: { type: 'number' }, description: 'Preview-only [x,y,z] seat marker in internal model coordinates.' },
+        seat_locator: { type: 'string', description: 'Preview-only locator name for the seat marker crosshair.' },
+        seat_xray: { type: 'boolean' },
+        treadmill_speed: { type: 'number', description: 'Preview-only ground grid scroll speed (model units/sec).' },
         width: { type: 'number' },
         height: { type: 'number' },
         return_image: { type: 'boolean' },
@@ -354,6 +358,10 @@ const TOOLS = [
         env: { type: 'object' },
         show_locators: { type: 'boolean' },
         locators_xray: { type: 'boolean' },
+        seat_position: { type: 'array', items: { type: 'number' }, description: 'Preview-only [x,y,z] seat marker in internal model coordinates.' },
+        seat_locator: { type: 'string', description: 'Preview-only locator name for the seat marker crosshair.' },
+        seat_xray: { type: 'boolean' },
+        treadmill_speed: { type: 'number', description: 'Preview-only ground grid scroll speed (model units/sec).' },
         output_path: { type: 'string' },
         return_image: { type: 'boolean' },
       },
@@ -790,7 +798,20 @@ function callTool(name, args, workspaceRoot) {
         time: atTime,
       });
       let pose = null;
-      if (args.anim_path) {
+      if (Array.isArray(args.anim_stack) && args.anim_stack.length > 0) {
+        const animProj = args.anim_path
+          ? parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')))
+          : project;
+        const stackEntries = args.anim_stack.map((item) => {
+          const nm = typeof item === 'string' ? item : item.name;
+          const anim = resolveAnimationByName(animProj.animations, nm);
+          if (!anim) {
+            throw new Error(`Animation '${nm}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+          }
+          return { animation: anim, weight: typeof item === 'object' ? item.weight : undefined, time: typeof item === 'object' ? item.time : undefined };
+        });
+        pose = sampleAnimationStack(stackEntries, atTime, built.env).pose;
+      } else if (args.anim_path) {
         const animProj = parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')));
         const anim = resolveAnimationByName(animProj.animations, args.anim_name);
         if (args.anim_name && !anim) {
@@ -812,13 +833,16 @@ function callTool(name, args, workspaceRoot) {
         wireframe: Boolean(args.wireframe),
         showLocators: Boolean(args.show_locators),
         locatorsXray: Boolean(args.locators_xray),
+        seatPosition: args.seat_locator || args.seat_position || undefined,
+        seatMarkerXray: Boolean(args.seat_xray),
+        ...(args.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(args.treadmill_speed || 0) } : {}),
         width: args.width ?? 512,
         height: args.height ?? 512,
         texture,
         pose,
       });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, rendered.png);
-      return wrapResult({ saved: args.output_path || null, width: rendered.width, height: rendered.height, triangles: rendered.triangles, textured: Boolean(texture), bytes: rendered.png.length }, args.return_image ? rendered.png : null);
+      return wrapResult({ saved: args.output_path || null, width: rendered.width, height: rendered.height, triangles: rendered.triangles, reference_triangles: rendered.reference_triangles, textured: Boolean(texture), bytes: rendered.png.length }, args.return_image ? rendered.png : null);
     }
     case 'bedrock_render_sheet': {
       const project = loadModel(args, workspaceRoot);
@@ -856,7 +880,11 @@ function callTool(name, args, workspaceRoot) {
             overrideVariables: baseEnv.variable || baseEnv.v || null,
             time: ft,
           });
-          frames.push({ view: args.view || 'iso', pose: sampleAnimationPose(anim, ft, built.env).pose });
+          frames.push({
+            view: args.view || 'iso',
+            pose: sampleAnimationPose(anim, ft, built.env).pose,
+            ...(args.treadmill_speed !== undefined ? { treadmillOffset: ft * Number(args.treadmill_speed || 0) } : {}),
+          });
         }
       } else {
         const views = Array.isArray(args.views) && args.views.length > 0 ? args.views : ['iso', 'front', 'right', 'back'];
@@ -871,6 +899,8 @@ function callTool(name, args, workspaceRoot) {
         wireframe: Boolean(args.wireframe),
         showLocators: Boolean(args.show_locators),
         locatorsXray: Boolean(args.locators_xray),
+        seatPosition: args.seat_locator || args.seat_position || undefined,
+        seatMarkerXray: Boolean(args.seat_xray),
         texture,
       });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, sheet.png);
@@ -929,7 +959,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.5.0',
+              version: '1.6.0',
               engine: 'node',
             },
           },

@@ -51,7 +51,11 @@ export function getCapabilities() {
       remove_bounding_box: ['name'],
       set_display_transform: ['slot', 'translation?', 'rotation?', 'scale?', 'fit_to_frame?'],
       remove_display_transform: ['slot'],
-      pack_uv: ['mode? (box_uv|per_face)', 'padding?', 'powerOfTwo?', 'maxWidth?'],
+      pack_uv: ['mode? (box_uv|per_face)', 'padding?', 'powerOfTwo?', 'maxWidth?', 'gutter_dilation?'],
+      stitch_textures: ['sources', 'padding?', 'maxWidth?', 'powerOfTwo?', 'save_texture?'],
+      optimize_faces: ['convert_box_uv?'],
+      snap_to_grid: ['grid', 'snap_positions?', 'snap_pivot?', 'snap_bones?', 'snap_uv?', 'allow_flat?'],
+      rename_bones: ['renames'],
       set_meta: ['identifier?', 'texture_width?', 'texture_height?', 'format?', 'is_attachable?', 'visible_box?', 'box_uv?'],
     },
     procedural_shapes: {
@@ -70,6 +74,8 @@ export function getCapabilities() {
       add_effect_keyframe: ['animation', 'effect_type (sound|particle|timeline)', 'time', 'effect', 'locator?', 'script?'],
       add_animation_controller: ['name', 'initial_state?'],
       add_controller_state: ['controller', 'state', 'animations?', 'transitions?', 'on_entry?', 'on_exit?', 'blend_transition?'],
+      bake_animation: ['animation', 'name?', 'fps?', 'length?', 'loop?', 'override?', 'keep_effects?', 'replace?', 'ik?'],
+      apply_easing: ['animation', 'easing', 'bone?', 'channel?', 'start_time?', 'end_time?', 'fps?', 'include_steps?'],
     },
     paint_ops: {
       fill_canvas: ['color'],

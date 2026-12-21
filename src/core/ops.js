@@ -20,15 +20,21 @@ import {
 } from './model.js';
 import { isModernBedrockGeo, parseBedrockGeometry, compileBedrockGeometry, mergeIntoBedrockFile } from './codecs/bedrock.js';
 import { isLegacyBedrockGeo, parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from './codecs/bedrock-old.js';
-import { isBedrockAnimation, parseBedrockAnimations, compileBedrockAnimations } from './codecs/animation.js';
+import { isBedrockAnimation, parseBedrockAnimations, compileBedrockAnimations, resolveAnimationByName, sampleAnimationPose } from './codecs/animation.js';
 import { isBedrockAnimationController, parseAnimationControllers, compileAnimationControllers } from './codecs/animation-controller.js';
 import { isVoxelShape, parseVoxelShape } from './codecs/voxel-shape.js';
 import { isBBModel, parseBBModel, compileBBModel, extractEmbeddedTexturePNG, attachEmbeddedTexturePNG } from './codecs/bbmodel.js';
 import { decodePNG } from './png.js';
 import { exportGLTF, exportOBJ, exportSTL, generateMTL } from './codecs/exporters.js';
 import { renderContactSheetPNG } from './renderer.js';
-import { computeBoxUVRects, packUVAtlas } from './uv.js';
+import { bakeBoxUVIntoFaces, packUVAtlas } from './uv.js';
 import { applyShapeBuilder } from './shapes.js';
+import { roundNum } from './math.js';
+import { optimizeFaces } from './optimize.js';
+import { stitchTextures } from './texture-stitch.js';
+import { bakeAnimation, easeVectorAt } from './bake.js';
+import { getEasing } from './easing.js';
+import { bakeTwoBoneIK } from './ik.js';
 
 /**
  * Auto-detect and parse any supported Bedrock JSON file into a normalized Project.
@@ -239,22 +245,6 @@ function mirrorPerFaceUVs(faces) {
     };
   }
   return out;
-}
-
-function populatePerFaceFromBoxUV(cube) {
-  const rects = computeBoxUVRects(cube, false);
-  const faces = {};
-  for (const fn of FACE_NAMES) {
-    const [u1, v1, u2, v2] = rects[fn];
-    faces[fn] = {
-      uv: [u1, v1],
-      uv_size: [u2 - u1, v2 - v1],
-      rotation: 0,
-      material_instance: cube.faces?.[fn]?.material_instance || null,
-      enabled: true,
-    };
-  }
-  cube.faces = faces;
 }
 
 /**
@@ -618,7 +608,7 @@ export function applyProjectOp(project, op) {
         const wasBox = cube.box_uv;
         cube.box_uv = Boolean(op.box_uv);
         // Bake AFTER applying from/to/uv_offset/mirror_uv edits above so baked face rects reflect the updated cube
-        if (wasBox && !cube.box_uv) populatePerFaceFromBoxUV(cube);
+        if (wasBox && !cube.box_uv) bakeBoxUVIntoFaces(cube);
       }
       return cube;
     }
@@ -637,7 +627,7 @@ export function applyProjectOp(project, op) {
         const wasBox = cube.box_uv;
         cube.box_uv = Boolean(op.box_uv);
         if (wasBox && !cube.box_uv) {
-          populatePerFaceFromBoxUV(cube);
+          bakeBoxUVIntoFaces(cube);
         } else if (!cube.box_uv && (!cube.faces || Object.keys(cube.faces).length === 0)) {
           cube.faces = createDefaultFaces(getCubeSize(cube, false));
         }
@@ -668,8 +658,7 @@ export function applyProjectOp(project, op) {
       }
       for (const cube of targets) {
         if (cube.box_uv) {
-          populatePerFaceFromBoxUV(cube);
-          cube.box_uv = false;
+          bakeBoxUVIntoFaces(cube);
         }
         if (!cube.faces) cube.faces = createDefaultFaces(getCubeSize(cube, false));
         for (const fn of faces) {
@@ -893,6 +882,280 @@ export function applyProjectOp(project, op) {
     }
     case 'pack_uv':
       return packUVAtlas(project, op);
+    case 'stitch_textures': {
+      const res = stitchTextures(project, op.sources, op);
+      return {
+        atlas_width: res.atlasWidth,
+        atlas_height: res.atlasHeight,
+        placements: res.placements,
+      };
+    }
+    case 'optimize_faces': {
+      const res = optimizeFaces(project, op);
+      return { faces_disabled: res.faces_disabled, details: res.details };
+    }
+    case 'snap_to_grid': {
+      const grid = Number(op.grid ?? 0.5);
+      if (!(grid > 0) || !Number.isFinite(grid)) {
+        throw new Error('grid must be a positive finite number');
+      }
+      const snapPositions = op.snap_positions !== false;
+      const snapPivot = op.snap_pivot === true;
+      const snapBones = op.snap_bones === true;
+      const snapUv = op.snap_uv === true;
+      const allowFlat = op.allow_flat === true;
+      const snapVal = (v) => roundNum(Math.round(Number(v) / grid) * grid, 6);
+
+      let snappedCubes = 0;
+      let snappedBones = 0;
+      let maxDelta = 0;
+      let bumpedThicknessCount = 0;
+      const notes = [];
+      const trackDelta = (before, after) => {
+        const d = Math.abs(after - before);
+        if (d > maxDelta) maxDelta = d;
+        return d > 1e-9;
+      };
+
+      for (const c of project.cubes || []) {
+        let changed = false;
+        if (snapPositions) {
+          const f = [0, 1, 2].map((i) => snapVal(c.from[i]));
+          const t = [0, 1, 2].map((i) => snapVal(c.to[i]));
+          for (let i = 0; i < 3; i++) {
+            if ((c.to[i] - c.from[i]) > 1e-6 && (t[i] - f[i]) <= 1e-6 && !allowFlat) {
+              t[i] = roundNum(f[i] + grid, 6);
+              bumpedThicknessCount++;
+              notes.push(`Cube '${c.name}' axis ${['x', 'y', 'z'][i]} bumped to thickness ${grid}`);
+            }
+            if (trackDelta(c.from[i], f[i])) changed = true;
+            if (trackDelta(c.to[i], t[i])) changed = true;
+          }
+          c.from = f;
+          c.to = t;
+        }
+        if (snapPivot && Array.isArray(c.origin)) {
+          const o = [0, 1, 2].map((i) => snapVal(c.origin[i]));
+          for (let i = 0; i < 3; i++) if (trackDelta(c.origin[i], o[i])) changed = true;
+          c.origin = o;
+        }
+        if (snapUv) {
+          if (c.box_uv && Array.isArray(c.uv_offset)) {
+            const uvo = c.uv_offset.map(snapVal);
+            if (trackDelta(c.uv_offset[0], uvo[0]) || trackDelta(c.uv_offset[1], uvo[1])) changed = true;
+            c.uv_offset = uvo;
+          } else if (c.faces) {
+            for (const fObj of Object.values(c.faces)) {
+              if (fObj && Array.isArray(fObj.uv)) {
+                const nuv = fObj.uv.map(snapVal);
+                if (trackDelta(fObj.uv[0], nuv[0]) || trackDelta(fObj.uv[1], nuv[1])) changed = true;
+                fObj.uv = nuv;
+              }
+            }
+          }
+        }
+        if (changed) snappedCubes++;
+      }
+
+      if (snapBones) {
+        for (const b of project.bones || []) {
+          if (!Array.isArray(b.origin)) continue;
+          const o = [0, 1, 2].map((i) => snapVal(b.origin[i]));
+          let changed = false;
+          for (let i = 0; i < 3; i++) if (trackDelta(b.origin[i], o[i])) changed = true;
+          if (changed) {
+            b.origin = o;
+            snappedBones++;
+          }
+        }
+      }
+
+      return {
+        snapped_cubes: snappedCubes,
+        snapped_bones: snappedBones,
+        max_delta: roundNum(maxDelta, 6),
+        bumped_thickness_count: bumpedThicknessCount,
+        notes,
+      };
+    }
+    case 'rename_bones': {
+      const renames = op.renames;
+      if (!renames || typeof renames !== 'object' || Array.isArray(renames)) {
+        throw new Error('rename_bones: renames must be a plain object mapping oldName -> newName');
+      }
+      const bones = project.bones || [];
+      const existingLower = new Set(bones.map((b) => b.name.toLowerCase()));
+      for (const k of Object.keys(renames)) {
+        if (!existingLower.has(k.toLowerCase())) {
+          throw new Error(`rename_bones: no bone named '${k}'`);
+        }
+      }
+      const finalNameByLowerOld = new Map();
+      for (const b of bones) {
+        const oldL = b.name.toLowerCase();
+        let entryKey = Object.prototype.hasOwnProperty.call(renames, b.name) ? b.name : null;
+        if (entryKey === null) {
+          entryKey = Object.keys(renames).find((k) => k.toLowerCase() === oldL) ?? null;
+        }
+        if (entryKey !== null) {
+          const target = String(renames[entryKey]);
+          if (!target || !/^[\w.-]+$/.test(target)) {
+            throw new Error(`Invalid bone name '${target}'`);
+          }
+          finalNameByLowerOld.set(oldL, target);
+        } else {
+          finalNameByLowerOld.set(oldL, b.name);
+        }
+      }
+      const finalNames = bones.map((b) => finalNameByLowerOld.get(b.name.toLowerCase()));
+      if (new Set(finalNames.map((n) => n.toLowerCase())).size !== finalNames.length) {
+        const counts = new Map();
+        for (const n of finalNames) counts.set(n.toLowerCase(), (counts.get(n.toLowerCase()) || 0) + 1);
+        const dupes = [...new Set(finalNames.filter((n) => counts.get(n.toLowerCase()) > 1))];
+        throw new Error(`rename_bones: final bone name collision: ${dupes.join(', ')}`);
+      }
+
+      const renamedMap = new Map();
+      const bonePairs = bones.map((b) => {
+        const fn = finalNameByLowerOld.get(b.name.toLowerCase());
+        if (fn !== b.name) renamedMap.set(b.name.toLowerCase(), fn);
+        return [b, b.name, fn];
+      });
+
+      // Loop 1: remap string references while bone.name still holds originals
+      for (const b of bones) {
+        if (b.parent && renamedMap.has(String(b.parent).toLowerCase())) {
+          b.parent = renamedMap.get(String(b.parent).toLowerCase());
+        }
+      }
+      for (const list of [project.cubes, project.locators, project.null_objects, project.texture_meshes]) {
+        for (const it of list || []) {
+          if (it.bone && renamedMap.has(String(it.bone).toLowerCase())) {
+            it.bone = renamedMap.get(String(it.bone).toLowerCase());
+          }
+        }
+      }
+      for (const anim of project.animations || []) {
+        const nb = {};
+        for (const [k, v] of Object.entries(anim.bones || {})) {
+          const nk = renamedMap.has(k.toLowerCase()) ? renamedMap.get(k.toLowerCase()) : k;
+          nb[nk] = v;
+        }
+        anim.bones = nb;
+      }
+
+      // Loop 2: assign final bone names
+      for (const [b, , fn] of bonePairs) b.name = fn;
+
+      return {
+        renamed_bones: renamedMap.size,
+        mapping: Object.fromEntries(
+          bonePairs.filter(([, orig, fn]) => fn !== orig).map(([, orig, fn]) => [orig, fn]),
+        ),
+      };
+    }
+    case 'bake_animation': {
+      if (typeof op.animation !== 'string' || op.animation.length === 0) {
+        throw new Error('bake_animation requires non-empty animation name string');
+      }
+      const list = project.animations || [];
+      const srcA = resolveAnimationByName(list, op.animation);
+      if (!srcA) {
+        throw new Error(`bake_animation: animation '${op.animation}' not found`);
+      }
+      const outName = op.name
+        ? (String(op.name).startsWith('animation.') ? String(op.name) : `animation.${op.name}`)
+        : `${srcA.name}.baked`;
+      const existingIdx = list.findIndex((a) => a.name === outName);
+      if (existingIdx >= 0 && op.replace !== true) {
+        throw new Error(`bake_animation: animation '${outName}' already exists (pass replace: true to overwrite)`);
+      }
+      const ikHook = op.ik ? bakeTwoBoneIK(project, op.ik).poseAtTime : undefined;
+      const res = bakeAnimation(project, {
+        animation: srcA,
+        name: outName,
+        fps: op.fps,
+        length: op.length,
+        loop: op.loop,
+        override: op.override,
+        keep_effects: op.keep_effects,
+        anim_time_update: op.anim_time_update,
+        blend_weight: op.blend_weight,
+        poseAtTime: ikHook,
+      });
+      if (existingIdx >= 0) list[existingIdx] = res.animation;
+      else list.push(res.animation);
+      return {
+        name: res.animation.name,
+        length: res.animation.length,
+        baked_keys: res.baked_keys,
+        bones_baked: res.bones_baked,
+      };
+    }
+    case 'apply_easing': {
+      const anim = resolveAnimationByName(project.animations || [], op.animation);
+      if (!anim) {
+        throw new Error(`Animation '${op.animation}' not found`);
+      }
+      const easingFn = getEasing(String(op.easing || 'linear'));
+      const fps = Math.max(1, Math.min(1000, Number(op.fps ?? 20)));
+      const includeSteps = op.include_steps === true;
+      const tStart = op.start_time !== undefined ? Number(op.start_time) : 0;
+      const tEnd = op.end_time !== undefined ? Number(op.end_time) : Number(anim.length || 0);
+      const targetBones = op.bone ? [op.bone] : Object.keys(anim.bones || {});
+      const targetChannels = op.channel ? [op.channel] : ['rotation', 'position', 'scale'];
+      const DEFAULTS = { position: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
+
+      // Precompute endpoint poses chronologically so Molang `this` state remains ordered
+      const allTimes = new Set();
+      for (const bn of targetBones) {
+        for (const ch of targetChannels) {
+          for (const kf of anim.bones?.[bn]?.channels?.[ch] || []) allTimes.add(kf.time);
+        }
+      }
+      const sortedTimes = [...allTimes].sort((a, b) => a - b);
+      const poseCache = new Map();
+      for (const tv of sortedTimes) {
+        poseCache.set(tv, sampleAnimationPose(anim, tv, op.env || {}).pose || {});
+      }
+
+      let keysInserted = 0;
+      for (const bn of targetBones) {
+        const boneEntry = anim.bones?.[bn];
+        if (!boneEntry?.channels) continue;
+        for (const ch of targetChannels) {
+          const kfs = boneEntry.channels[ch];
+          if (!Array.isArray(kfs) || kfs.length < 2) continue;
+          kfs.sort((a, b) => a.time - b.time);
+          const additions = [];
+          for (let i = 0; i < kfs.length - 1; i++) {
+            const k1 = kfs[i];
+            const k2 = kfs[i + 1];
+            const span = k2.time - k1.time;
+            if (span <= 1e-6) continue;
+            if (k2.time < tStart - 1e-6 || k1.time > tEnd + 1e-6) continue;
+            if (k1.interpolation === 'step' && !includeSteps) continue;
+
+            const aVec = poseCache.get(k1.time)?.[bn]?.[ch] || DEFAULTS[ch];
+            const bVec = poseCache.get(k2.time)?.[bn]?.[ch] || DEFAULTS[ch];
+            const steps = Math.max(2, Math.round(span * fps));
+            k1.interpolation = 'linear';
+            k2.interpolation = 'linear';
+            for (let k = 1; k < steps; k++) {
+              const u = k / steps;
+              const tk = roundNum(k1.time + span * u, 6);
+              const vec = easeVectorAt(aVec, bVec, easingFn(u)).map((n) => roundNum(n, 5));
+              additions.push({ time: tk, pre: vec.slice(), post: vec.slice(), interpolation: 'linear' });
+              keysInserted++;
+            }
+          }
+          if (additions.length > 0) {
+            boneEntry.channels[ch] = [...kfs, ...additions].sort((a, b) => a.time - b.time);
+          }
+        }
+      }
+      return { animation: anim.name, easing: String(op.easing || 'linear'), keys_inserted: keysInserted };
+    }
     case 'set_meta': {
       if (op.identifier) project.identifier = String(op.identifier).replace(/^geometry\./, '');
       if (op.texture_width) project.texture_width = Number(op.texture_width);

@@ -69,6 +69,26 @@ export function renderProjectPNG(project, opts = {}) {
     texture: opts.texture || null,
     textures: opts.textures || null,
   });
+  const mainTriCount = tris.length;
+
+  // Preview-only reference model (never pushed into triangulateProject/OBJ/STL/glTF exports)
+  if (opts.reference && opts.reference.project) {
+    const off = Array.isArray(opts.reference.offset) ? opts.reference.offset : [24, 0, 0];
+    const tint = opts.reference.tint !== undefined ? opts.reference.tint : [160, 175, 205, 255];
+    const refTris = triangulateProject(opts.reference.project, { pose: opts.reference.pose || null });
+    for (const rt of refTris) {
+      tris.push({
+        cube: `ref:${rt.cube}`,
+        bone: rt.bone,
+        face: rt.face,
+        positions: rt.positions.map((p) => [p[0] + off[0], p[1] + off[1], p[2] + off[2]]),
+        uvs: rt.uvs,
+        normal: rt.normal,
+        ...(tint ? { color: tint } : {}),
+        forceSolid: true,
+      });
+    }
+  }
 
   // Compute bounding sphere for auto-framing
   let minX = Infinity, minY = Infinity, minZ = Infinity;
@@ -133,15 +153,19 @@ export function renderProjectPNG(project, opts = {}) {
   if (showGrid) {
     const half = 16;
     const step = 4;
+    const span = 2 * half;
+    const treadmillOffset = Number(opts.treadmillOffset || 0);
+    const shift = ((treadmillOffset % span) + span) % span;
     for (let i = -half; i <= half; i += step) {
       const isAxis = i === 0;
       const colZ = isAxis ? [90, 145, 255, 190] : [70, 80, 96, 120];
-      const colX = isAxis ? [255, 95, 95, 190] : [70, 80, 96, 120];
+      const colX = (shift === 0 && isAxis) ? [255, 95, 95, 190] : [70, 80, 96, 120];
       const p1 = projectPoint([i, 0, -half]);
       const p2 = projectPoint([i, 0, half]);
       if (p1 && p2) drawLine(rgba, depth, width, height, p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], colZ);
-      const p3 = projectPoint([-half, 0, i]);
-      const p4 = projectPoint([half, 0, i]);
+      const zPos = shift === 0 ? i : (-half + ((((i + half - shift) % span) + span) % span));
+      const p3 = projectPoint([-half, 0, zPos]);
+      const p4 = projectPoint([half, 0, zPos]);
       if (p3 && p4) drawLine(rgba, depth, width, height, p3[0], p3[1], p3[2], p4[0], p4[1], p4[2], colX);
     }
   }
@@ -175,7 +199,7 @@ export function renderProjectPNG(project, opts = {}) {
 
       const ndotl = Math.abs(v3Dot(tri.normal, lightDir));
       const shade = 0.42 + 0.58 * ndotl;
-      const baseColor = FACE_COLORS[tri.face] || [190, 200, 215, 255];
+      const baseColor = tri.color || FACE_COLORS[tri.face] || [190, 200, 215, 255];
 
       const invZ0 = 1 / p0[2];
       const invZ1 = 1 / p1[2];
@@ -200,7 +224,7 @@ export function renderProjectPNG(project, opts = {}) {
             r = Math.round((tri.normal[0] * 0.5 + 0.5) * 255);
             g = Math.round((tri.normal[1] * 0.5 + 0.5) * 255);
             b = Math.round((tri.normal[2] * 0.5 + 0.5) * 255);
-          } else if (tex) {
+          } else if (tex && !tri.forceSolid) {
             let u = (w0 * tri.uvs[0][0] * invZ0 + w1 * tri.uvs[1][0] * invZ1 + w2 * tri.uvs[2][0] * invZ2) * z;
             let v = (w0 * tri.uvs[0][1] * invZ0 + w1 * tri.uvs[1][1] * invZ1 + w2 * tri.uvs[2][1] * invZ2) * z;
             // Bias slightly toward face UV center to prevent neighbor pixel bleed on mirrored faces
@@ -267,7 +291,46 @@ export function renderProjectPNG(project, opts = {}) {
     }
   }
 
-  return { width, height, rgba, triangles: tris.length, png: encodePNG(width, height, rgba) };
+  // Preview-only riding seat marker crosshair (never emitted into .geo.json)
+  if (opts.seatPosition !== undefined && opts.seatPosition !== null) {
+    const seatMats = computeBoneWorldMatrices(project, opts.pose || null);
+    let wp;
+    if (typeof opts.seatPosition === 'string') {
+      const locs = project.locators || [];
+      const exact = locs.find((l) => l.name === opts.seatPosition);
+      const loc = exact || locs.find((l) => l.name.toLowerCase() === opts.seatPosition.toLowerCase());
+      if (!loc) throw new Error(`Seat locator '${opts.seatPosition}' not found`);
+      const bm = loc.bone ? seatMats.get(String(loc.bone).toLowerCase()) : null;
+      wp = bm ? m4TransformPoint(bm, loc.position) : loc.position;
+    } else if (Array.isArray(opts.seatPosition) && opts.seatPosition.length === 3) {
+      const pos = [Number(opts.seatPosition[0]), Number(opts.seatPosition[1]), Number(opts.seatPosition[2])];
+      if (opts.seatBone) {
+        const bmS = seatMats.get(String(opts.seatBone).toLowerCase());
+        wp = bmS ? m4TransformPoint(bmS, pos) : pos;
+      } else {
+        wp = pos;
+      }
+    }
+    if (wp) {
+      const arm = 2.5;
+      const seatCol = Array.isArray(opts.seatColor) ? opts.seatColor : [255, 70, 210, 255];
+      const seatBias = opts.seatMarkerXray ? Infinity : 0.35;
+      for (const delta of [[arm, 0, 0], [0, arm, 0], [0, 0, arm]]) {
+        const pa = projectPoint([wp[0] - delta[0], wp[1] - delta[1], wp[2] - delta[2]]);
+        const pb = projectPoint([wp[0] + delta[0], wp[1] + delta[1], wp[2] + delta[2]]);
+        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], seatCol, seatBias);
+      }
+    }
+  }
+
+  return {
+    width,
+    height,
+    rgba,
+    triangles: mainTriCount,
+    reference_triangles: tris.length - mainTriCount,
+    png: encodePNG(width, height, rgba),
+  };
 }
 
 /**

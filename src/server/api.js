@@ -25,7 +25,7 @@ import {
   extractEmbeddedTexturePNG,
   parseAnyBedrockJSON,
 } from '../core/ops.js';
-import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../core/painter.js';
+import { describeCubeUVMap, inspectTexture, parseColor, runPaintPipeline } from '../core/painter.js';
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
@@ -86,7 +86,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.5.0',
+      version: '1.6.0',
       engine: 'node',
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
@@ -98,7 +98,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.5.0',
+      version: '1.6.0',
       engine: 'node',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png'],
@@ -409,6 +409,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       }
       pose = sampleAnimationPose(anim, atTime, built.env).pose;
     }
+    const refOpt = body?.reference_geo_path
+      ? {
+          project: parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, String(body.reference_geo_path), { mustBeFile: true }), 'utf8'))),
+          offset: Array.isArray(body.reference_offset) ? body.reference_offset.map(Number) : [24, 0, 0],
+          ...(body.reference_tint !== undefined ? { tint: body.reference_tint === null ? null : parseColor(body.reference_tint) } : {}),
+        }
+      : undefined;
     const rendered = renderProjectPNG(project, {
       width: body?.width ?? 512,
       height: body?.height ?? 512,
@@ -419,6 +426,10 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       wireframe: Boolean(body?.wireframe),
       showLocators: Boolean(body?.show_locators),
       locatorsXray: Boolean(body?.locators_xray),
+      seatPosition: body?.seat_locator || body?.seat_position || undefined,
+      seatMarkerXray: Boolean(body?.seat_xray),
+      reference: refOpt,
+      ...(body?.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(body.treadmill_speed || 0) } : {}),
       grid: body?.grid !== false,
       texture: tex,
       pose,
@@ -428,6 +439,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
         width: rendered.width,
         height: rendered.height,
         triangles: rendered.triangles,
+        reference_triangles: rendered.reference_triangles,
         png_base64: rendered.png.toString('base64'),
       });
     } else {
@@ -470,6 +482,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
           frames.push({
             view: body?.view || 'iso',
             pose: sampleAnimationPose(anim, ft, built.env).pose,
+            ...(body?.treadmill_speed !== undefined ? { treadmillOffset: ft * Number(body.treadmill_speed || 0) } : {}),
           });
         }
       }
@@ -477,6 +490,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       const views = Array.isArray(body?.views) && body.views.length > 0 ? body.views : ['iso', 'front', 'right', 'back'];
       frames = views.map((v) => ({ view: v }));
     }
+    const refOptSheet = body?.reference_geo_path
+      ? {
+          project: parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, String(body.reference_geo_path), { mustBeFile: true }), 'utf8'))),
+          offset: Array.isArray(body.reference_offset) ? body.reference_offset.map(Number) : [24, 0, 0],
+          ...(body.reference_tint !== undefined ? { tint: body.reference_tint === null ? null : parseColor(body.reference_tint) } : {}),
+        }
+      : undefined;
     const sheet = renderContactSheetPNG(project, {
       cellWidth: body?.cell_width ?? 256,
       cellHeight: body?.cell_height ?? 256,
@@ -486,6 +506,9 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       wireframe: Boolean(body?.wireframe),
       showLocators: Boolean(body?.show_locators),
       locatorsXray: Boolean(body?.locators_xray),
+      seatPosition: body?.seat_locator || body?.seat_position || undefined,
+      seatMarkerXray: Boolean(body?.seat_xray),
+      reference: refOptSheet,
       grid: body?.grid !== false,
       texture: tex,
     });
