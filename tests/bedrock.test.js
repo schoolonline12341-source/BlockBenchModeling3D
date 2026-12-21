@@ -27,6 +27,8 @@ import { validateProject } from '../src/core/validator.js';
 import { createPresetProject, applyProjectOp, applyAnimationOp, buildBedrockPackArtifacts, parseAnyBedrockJSON, serializeProjectForPath, diffProjects, ProjectHistory } from '../src/core/ops.js';
 import { parseJSONWithComments } from '../src/core/json-safe.js';
 import { createTexture, describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
+import { buildBehaviorPackArtifacts, computeCollisionBox } from '../src/core/behavior-pack.js';
+import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, setupRigSlots } from '../src/core/mob-presets.js';
 import { stitchTextures } from '../src/core/texture-stitch.js';
 import { optimizeFaces } from '../src/core/optimize.js';
 import { bakeAnimation, extractRootMotion } from '../src/core/bake.js';
@@ -1239,7 +1241,7 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
   // F20 + F22 CLI smoke: strict --anim-name fails clearly; `engine` reports node honestly
   const eng = JSON.parse(execFileSync(process.execPath, [CLI, 'engine'], { encoding: 'utf8' }));
   assert.equal(eng.engine, 'node');
-  assert.equal(eng.version, '1.6.0');
+  assert.equal(eng.version, '1.7.0');
   assert.equal(eng.rust_accelerator_active, false);
   const tmpOut = join(tmpdir(), `bb-bad-anim-${Date.now()}.png`);
   assert.throws(() => {
@@ -2068,6 +2070,120 @@ test('v1.6: Bedrock-signed `this` in stacked animations preserves X/Y sign parit
   assert.deepEqual(stacked.pose.arm.rotation, [-15, -20, 30]);
   // Bedrock position [4, 0, 0] -> internal [-4, 0, 0]; delta Bedrock [6, 0, 0] -> internal [-6, 0, 0]
   assert.deepEqual(stacked.pose.arm.position, [-6, 0, 0]);
+});
+
+test('v1.7: Behavior Pack skeleton generation, collision_box, spawn_egg pairing, rideable seat, and CLI export-bp', () => {
+  const p = createPresetProject('humanoid', 'sky_knight');
+  p.locators.push({ name: 'seat', bone: 'body', position: [0, 20, 0], rotation: [0, 0, 0] });
+  const col = computeCollisionBox(p);
+  assert.ok(col.width >= 0.4 && col.height >= 1.5);
+
+  const pack = buildBedrockPackArtifacts(p, {
+    includeBehaviorPack: true,
+    includeExports: false,
+    includeTurnaround: false,
+    entityIdentifier: 'test:sky_knight',
+    health: 40,
+    movementSpeed: 0.35,
+    spawnEggBase: '#112233',
+    spawnEggOverlay: '#AABBCC',
+  });
+  const rpManifest = JSON.parse(pack['manifest.json']);
+  const rpEntity = JSON.parse(pack['entity/sky_knight.entity.json']);
+  assert.deepEqual(rpEntity['minecraft:client_entity'].description.spawn_egg, {
+    base_color: '#112233',
+    overlay_color: '#AABBCC',
+  });
+
+  const bpManifest = JSON.parse(pack['behavior_pack/manifest.json']);
+  assert.equal(bpManifest.modules[0].type, 'data');
+  assert.equal(bpManifest.dependencies[0].uuid, rpManifest.header.uuid);
+
+  const bpEntity = JSON.parse(pack['behavior_pack/entities/sky_knight.json']);
+  assert.equal(bpEntity['minecraft:entity'].description.identifier, 'test:sky_knight');
+  assert.equal(bpEntity['minecraft:entity'].components['minecraft:health'].max, 40);
+  assert.equal(bpEntity['minecraft:entity'].components['minecraft:movement'].value, 0.35);
+  assert.deepEqual(bpEntity['minecraft:entity'].components['minecraft:collision_box'], { width: col.width, height: col.height });
+  assert.ok(bpEntity['minecraft:entity'].components['minecraft:rideable']);
+  assert.deepEqual(JSON.parse(pack['behavior_pack/loot_tables/entities/sky_knight.json']), { pools: [] });
+  assert.equal(JSON.parse(pack['behavior_pack/spawn_rules/sky_knight.json'])['minecraft:spawn_rules'].description.identifier, 'test:sky_knight');
+
+  const tmp = mkdtempSync(join(tmpdir(), 'bb-bp-cli-'));
+  try {
+    const out = JSON.parse(execFileSync(process.execPath, [
+      CLI, 'export-bp', join(ROOT, 'examples/guardian_bot.geo.json'),
+      '--out-dir', tmp, '--entity-id', 'demo:bot', '--health', '30',
+    ], { encoding: 'utf8' }));
+    assert.equal(out.entity_identifier, 'demo:bot');
+    assert.ok(out.files.length === 4);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('v1.7: mirror_bones symmetry (mirrored vs shared UV), Molang presets, and rig slot helpers', () => {
+  const p = createProject({ identifier: 'sym_mob', format: 'bedrock' });
+  applyProjectOp(p, { type: 'add_bone', name: 'root', origin: [0, 0, 0] });
+  applyProjectOp(p, { type: 'add_bone', name: 'leftWing', parent: 'root', origin: [-4, 14, 0], rotation: [0, 15, 25] });
+  applyProjectOp(p, { type: 'add_cube', name: 'leftWing_blade', bone: 'leftWing', from: [-10, 12, -1], to: [-4, 16, 1], box_uv: true, uv_offset: [0, 0], mirror_uv: false });
+  const mRes = applyProjectOp(p, { type: 'mirror_bones', bones: ['leftWing'], mirror_uv: false });
+  assert.equal(mRes.mirrored_groups, 1);
+  const rWing = p.bones.find((b) => b.name === 'rightWing');
+  assert.ok(rWing);
+  assert.deepEqual(rWing.origin, [4, 14, 0]);
+  assert.deepEqual(rWing.rotation, [0, -15, -25]);
+  const rCube = p.cubes.find((c) => c.bone === 'rightWing');
+  assert.equal(rCube.mirror_uv, false, 'mirror_uv: false must share UVs without flipping');
+  assert.deepEqual(rCube.from, [4, 12, -1]);
+  assert.deepEqual(rCube.to, [10, 16, 1]);
+
+  // Rig slot presets & Molang presets
+  const rig = createPresetProject('empty', 'rigged_mob');
+  assert.deepEqual(RIG_SLOT_PRESETS, ['humanoid_rig', 'held_item_slots', 'armor_slots']);
+  assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'humanoid_rig' }).created_bones.length >= 7);
+  assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'held_item_slots' }).created_bones.includes('rightItem'));
+  assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'armor_slots' }).created_locators.includes('armor_offset'));
+  applyProjectOp(rig, { type: 'add_bone', name: 'leftWing', parent: 'body', origin: [-4, 20, 0] });
+  applyProjectOp(rig, { type: 'add_bone', name: 'tail1', parent: 'body', origin: [0, 14, 4] });
+  assert.equal(ANIMATION_PRESETS.length, 5);
+  for (const preset of ANIMATION_PRESETS) {
+    const ar = applyProjectOp(rig, { type: 'apply_animation_preset', preset });
+    assert.ok(ar.bones.length >= 1, `preset ${preset} should configure >=1 bone`);
+  }
+  const headLookAnim = rig.animations.find((a) => a.name.endsWith('look_at_target'));
+  assert.ok(String(headLookAnim.bones.head.channels.rotation[0].post[0]).includes('query.target_x_rotation'));
+  const walkAnim = rig.animations.find((a) => a.name.endsWith('.walk'));
+  const pose = sampleAnimationPose(walkAnim, 0, { query: { modified_distance_moved: 0, modified_move_speed: 1 } }).pose;
+  assert.ok(Number.isFinite(pose.rightLeg.rotation[0]) && pose.rightLeg.rotation[0] === -pose.leftLeg.rotation[0]);
+});
+
+test('v1.7: renderer debug overlays (showBounds, showPivots, uv_heatmap overlap & mirror highlight)', () => {
+  const p = createProject({ identifier: 'dbg_ov', format: 'bedrock', texture_width: 32, texture_height: 32 });
+  p.bones.push(createBone({ name: 'root', origin: [0, 0, 0] }));
+  p.bones.push(createBone({ name: 'arm', parent: 'root', origin: [4, 12, 0] }));
+  // Intentionally overlap two cubes at uv [0, 0] and mirror a third
+  p.cubes.push(createCube({ name: 'c1', bone: 'root', from: [-4, 0, -4], to: [4, 8, 4], box_uv: true, uv_offset: [0, 0] }));
+  p.cubes.push(createCube({ name: 'c2', bone: 'arm', from: [4, 4, -2], to: [8, 12, 2], box_uv: true, uv_offset: [0, 0] }));
+  p.cubes.push(createCube({ name: 'c3', bone: 'root', from: [-10, 0, -2], to: [-6, 6, 2], box_uv: false }));
+  p.cubes[2].faces.north = { uv: [24, 24], uv_size: [-4, 6], rotation: 0, enabled: true };
+
+  const base = renderProjectPNG(p, { width: 160, height: 160, mode: 'shaded', grid: false });
+  const withBounds = renderProjectPNG(p, { width: 160, height: 160, mode: 'shaded', grid: false, showBounds: true });
+  const withPivots = renderProjectPNG(p, { width: 160, height: 160, mode: 'shaded', grid: false, showPivots: true });
+  const heatmap = renderProjectPNG(p, { width: 160, height: 160, mode: 'uv_heatmap', grid: false });
+  assert.ok(!withBounds.png.equals(base.png), 'showBounds must draw visible_bounds and collision_box wireframes');
+  assert.ok(!withPivots.png.equals(base.png), 'showPivots must draw RGB axis gizmos and hierarchy connectors');
+
+  let brightRed = 0;
+  let amberMirror = 0;
+  for (let i = 0; i < heatmap.width * heatmap.height; i++) {
+    const o = i * 4;
+    if (heatmap.rgba[o] > 90 && heatmap.rgba[o + 1] < 35 && heatmap.rgba[o + 2] < 35) brightRed++;
+    if (heatmap.rgba[o] > 90 && heatmap.rgba[o + 1] > 55 && heatmap.rgba[o + 2] < 35) amberMirror++;
+  }
+  assert.ok(brightRed > 50, `uv_heatmap should highlight overlapping cubes in bright red (got ${brightRed})`);
+  assert.ok(amberMirror > 10, `uv_heatmap should highlight mirrored/negative uv_size faces in amber (got ${amberMirror})`);
+  assert.equal(withBounds.triangles, base.triangles);
 });
 
 

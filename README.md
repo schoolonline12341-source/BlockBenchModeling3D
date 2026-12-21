@@ -10,7 +10,7 @@ A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https:/
 
 > **Honest environment notes:**
 > 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
-> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline, **but it was not compiled or executed inside this sandbox**. Run `npm run build:rust && npm run test:rust && npm run bench` locally to compile, test, and benchmark it against the Node.js engine. The Node.js engine (`v1.6.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**22 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **40 tests** ran and passed end-to-end.
+> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline, **but it was not compiled or executed inside this sandbox**. A cross-platform GitHub Actions workflow (`.github/workflows/rust-release.yml`) is included to compile, test, benchmark, and publish pre-built binaries for Linux (`x86_64`), macOS (`arm64`), and Windows (`x86_64`) on `v*` tags. Run `npm run build:rust && npm run test:rust && npm run bench` locally to compile, test, and benchmark it against the Node.js engine. The Node.js engine (`v1.7.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**22 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **43 tests** ran and passed end-to-end.
 > 3. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Visual Showcase
@@ -29,11 +29,16 @@ All renders below were generated directly by `bedrock-bb`'s pure-JS Z-buffered s
 
 ![Aegis Dragonling 6-frame hover animation strip](docs/images/aegis_hover_strip.png)
 
+**`v1.7.0` Debug Overlays (`--show-bounds --show-pivots` vs `--mode uv_heatmap`):**
+
+![Aegis Dragonling visible_bounds/collision_box wireframes, bone pivot RGB gizmos, hierarchy connectors, and UV overlap/mirroring heatmap](docs/images/v17_debug_overlays.png)
+
 ## Supported Bedrock Formats
 
 | Format | Import | Export | Notes |
 | --- | :---: | :---: | --- |
 | Bedrock Entity / Block (`1.12.0` – `1.21.110`) | ✓ | ✓ | Exact X-flip, rotation negation, `up`/`down` UV flip, bindings, locators, `_null_` objects, `texture_meshes`, `item_display_transforms` (opt-in/out via `include_item_display_transforms`), multi-geo merge |
+| Behavior Pack Skeleton (`1.20.80`) | — | ✓ | `manifest.json` (`type: "data"`, RP UUID link), `entities/<mob>.json` (`minecraft:collision_box`, `health`, `movement`, AI goals, auto `rideable` seat), `loot_tables/`, `spawn_rules/`, paired `spawn_egg` colors (`export-bp`, `export-pack --with-bp`) |
 | Legacy Bedrock (`1.8.0` / `1.10.0`) | ✓ | ✓ | `geometry.<name>` format; `1.10.0` `{ offset, rotation }` locator emit vs `1.8.0` plain arrays; `bind_pose_rotation` parity |
 | Client Entity (`.entity.json`) | ✓ | — | Parse & validate links (`geometry`, `textures`, `animations`, `render_controllers`, `pre_animation`); short-slot animation fallback in CLI previews |
 | Bedrock Animations (`1.8.0`) | ✓ | ✓ | Linear/step holds/catmullrom/bezier, `pre`/`post`, Molang X/Y inversion, Bedrock-signed `this` accumulator, baking, 20 easing curves, two-bone IK, root-motion extraction |
@@ -66,8 +71,15 @@ node bin/bedrock-bb.js bake-animation examples/guardian_bot.animation.json --ani
 node bin/bedrock-bb.js import-vox input.vox --out-geo prop.geo.json --texture prop.png
 node bin/bedrock-bb.js index-rp path/to/resource_pack --links -o rp_manifest.json
 
-# Export complete multi-file Bedrock pack (.bbmodel, .geo.json, .png, .animation.json, .animation_controller.json, .gltf, .obj+.mtl, .stl, turnaround PNG)
-node bin/bedrock-bb.js export-pack models/my_mob.bbmodel --out-dir packs/my_mob --show-locators
+# Export complete paired RP + Behavior Pack skeleton (manifest UUID link, collision_box, spawn_egg, loot/spawn stubs)
+node bin/bedrock-bb.js export-pack models/my_mob.bbmodel --out-dir packs/my_mob --with-bp --entity-id custom:my_mob --health 30 --show-locators
+node bin/bedrock-bb.js export-bp models/my_mob.bbmodel --out-dir packs/my_mob_bp --entity-id custom:my_mob
+
+# Auto-mirror limbs, apply Molang behavior presets, or inspect visual debug overlays
+node bin/bedrock-bb.js edit examples/guardian_bot.geo.json --op '{"type":"apply_animation_preset","preset":"head_look"}' -o bot_look.geo.json
+node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
+  --show-bounds --show-pivots -o debug_bounds.png
+node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --mode uv_heatmap -o uv_heatmap.png
 
 # Inspect UV coordinates & texture coverage
 node bin/bedrock-bb.js texture-info examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png
@@ -99,7 +111,7 @@ Included showcases:
 No `npm install` required — just Node.js ≥ 20:
 
 ```bash
-# Run the test suite (40 tests)
+# Run the test suite (43 tests)
 npm test
 
 # Run the Node.js engine benchmark (and compare against Rust if compiled)
@@ -208,7 +220,7 @@ Exposes **23** JSON-RPC 2.0 stdio tools:
 - **Export & Packaging (2):** `bedrock_convert`, `bedrock_export_pack`
 - **Rendering, Molang & Diff (4):** `bedrock_render_png`, `bedrock_render_sheet`, `bedrock_molang_eval`, `bedrock_diff`
 
-> Note: `v1.6.0` features (`stitch_textures`, `optimize_faces`, `snap_to_grid`, `rename_bones`, `bake_animation`, `apply_easing`, and `gutter_dilation`) route through `bedrock_edit` / `bedrock_pack_uv`, and preview overlays (`seat_position`, `seat_locator`, `seat_xray`, `treadmill_speed`) plus `anim_stack` are optional fields on `bedrock_render_png` and `bedrock_render_sheet`, keeping the tool count pinned at **23**.
+> Note: `v1.6.0`–`v1.7.0` features (`stitch_textures`, `optimize_faces`, `snap_to_grid`, `rename_bones`, `mirror_bones`, `setup_rig_slots`, `apply_animation_preset`, `bake_animation`, `apply_easing`, and `gutter_dilation`) route through `bedrock_edit` / `bedrock_pack_uv`, Behavior Pack options (`include_behavior_pack`, `health`, `movement_speed`, `spawn_egg_base`, `spawn_egg_overlay`) are optional fields on `bedrock_export_pack`, and preview/debug overlays (`seat_position`, `seat_locator`, `seat_xray`, `treadmill_speed`, `show_bounds`, `show_pivots`, `pivots_xray`, `mode: "uv_heatmap"`) plus `anim_stack` are optional fields on `bedrock_render_png` and `bedrock_render_sheet`, keeping the tool count pinned at **23**.
 
 ## Optional Rust Accelerator (`rust/bedrock-core`)
 

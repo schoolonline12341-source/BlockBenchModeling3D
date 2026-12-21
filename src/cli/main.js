@@ -28,6 +28,7 @@ import {
   serializeProjectForPath,
 } from '../core/ops.js';
 import { describeCubeUVMap, inspectTexture, loadTextureFromFile, parseColor, runPaintPipeline } from '../core/painter.js';
+import { buildBehaviorPackArtifacts } from '../core/behavior-pack.js';
 import { stitchTextures } from '../core/texture-stitch.js';
 import { bakeAnimation } from '../core/bake.js';
 import { parseVox, voxToProject } from '../core/vox.js';
@@ -130,9 +131,10 @@ Usage:
   bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
   bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--env '{}']
   bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--geometry NAME | --geo-index N] [--texture tex.png] [--pack-uv] [--ascii] [-o out]
-  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--no-exports] [--no-turnaround] [--show-locators]
-  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe] [--size WxH] [--wireframe] [--show-locators] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--time SEC]
-  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe] [--wireframe] [--show-locators] [--no-grid]
+  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
+  bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB]
+  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--time SEC]
+  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
   bedrock-bb diff <a.json> <b.json>
   bedrock-bb serve [--host 127.0.0.1|0.0.0.0] [--port 8080] [--auth-token TOKEN | --token-file FILE | --generate-token | --unsafe-no-auth] [--allowed-hosts a,b] [--allowed-origins a,b] [--workspace DIR] [--api-only] [--rate-limit N]
@@ -158,7 +160,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.6.0',
+      version: '1.7.0',
       engine: 'node',
       node: process.version,
       rust_accelerator_active: false,
@@ -432,6 +434,12 @@ export async function runCLI(argv = process.argv.slice(2)) {
       includeTurnaround: !flags['no-turnaround'],
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
+      includeBehaviorPack: Boolean(flags['with-bp']),
+      entityIdentifier: flags['entity-id'],
+      health: flags.health !== undefined ? Number(flags.health) : undefined,
+      movementSpeed: flags.speed !== undefined ? Number(flags.speed) : undefined,
+      spawnEggBase: flags['egg-base'],
+      spawnEggOverlay: flags['egg-overlay'],
     });
     const written = [];
     for (const [rel, data] of Object.entries(artifacts)) {
@@ -439,6 +447,35 @@ export async function runCLI(argv = process.argv.slice(2)) {
       written.push({ path: rel, bytes: Buffer.byteLength(data) });
     }
     process.stdout.write(JSON.stringify({ out_dir: outDir, files: written }, null, 2) + '\n');
+    return 0;
+  }
+
+  if (cmd === 'export-bp') {
+    const file = positionals[1];
+    const outDir = flags['out-dir'] || flags.out;
+    if (!file || !outDir) throw new Error('Usage: bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir>');
+    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const bp = buildBehaviorPackArtifacts(project, {
+      name: flags.name || project.identifier,
+      entityIdentifier: flags['entity-id'],
+      health: flags.health !== undefined ? Number(flags.health) : undefined,
+      movementSpeed: flags.speed !== undefined ? Number(flags.speed) : undefined,
+      spawnEggBase: flags['egg-base'],
+      spawnEggOverlay: flags['egg-overlay'],
+    });
+    const written = [];
+    for (const [rel, data] of Object.entries(bp.files)) {
+      writeFileEnsureDir(resolve(outDir, rel), data);
+      written.push({ path: rel, bytes: Buffer.byteLength(data) });
+    }
+    process.stdout.write(JSON.stringify({
+      out_dir: outDir,
+      entity_identifier: bp.entityIdentifier,
+      collision_box: bp.collision_box,
+      spawn_egg: bp.spawnEgg,
+      has_rideable_seat: bp.has_rideable_seat,
+      files: written,
+    }, null, 2) + '\n');
     return 0;
   }
 
@@ -618,6 +655,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
       wireframe: Boolean(flags.wireframe),
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
+      showBounds: Boolean(flags['show-bounds']),
+      showPivots: Boolean(flags['show-pivots']),
+      pivotsXray: flags['pivots-xray'] !== false,
       grid: !flags['no-grid'],
       seatPosition: parseSeatFlag(flags['seat-marker']),
       seatMarkerXray: Boolean(flags['seat-xray']),
@@ -732,6 +772,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
       wireframe: Boolean(flags.wireframe),
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
+      showBounds: Boolean(flags['show-bounds']),
+      showPivots: Boolean(flags['show-pivots']),
+      pivotsXray: flags['pivots-xray'] !== false,
       seatPosition: parseSeatFlag(flags['seat-marker']),
       seatMarkerXray: Boolean(flags['seat-xray']),
       reference: refOpt,

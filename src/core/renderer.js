@@ -5,9 +5,11 @@
  */
 
 import { clamp, computeBoneWorldMatrices, m4TransformPoint, v3Cross, v3Dot, v3Len, v3Norm, v3Sub } from './math.js';
+import { calculateVisibleBox } from './model.js';
+import { computeCollisionBox } from './behavior-pack.js';
 import { triangulateProject } from './codecs/exporters.js';
 import { encodePNG } from './png.js';
-import { FACE_COLORS, generateTemplateTexture } from './uv.js';
+import { FACE_COLORS, findUVIssues, generateTemplateTexture } from './uv.js';
 
 export const CAMERA_PRESETS = {
   iso: { yaw: 145, pitch: 22 },
@@ -59,10 +61,13 @@ export function renderProjectPNG(project, opts = {}) {
   const preset = CAMERA_PRESETS[opts.view] || CAMERA_PRESETS.iso;
   const yaw = ((opts.yaw !== undefined ? Number(opts.yaw) : preset.yaw) * Math.PI) / 180;
   const pitch = (clamp(opts.pitch !== undefined ? Number(opts.pitch) : preset.pitch, -89.5, 89.5) * Math.PI) / 180;
-  const mode = opts.mode || 'shaded'; // 'shaded' | 'textured' | 'wireframe' | 'normals'
+  const mode = opts.mode || 'shaded'; // 'shaded' | 'textured' | 'wireframe' | 'normals' | 'uv_heatmap'
   const showGrid = opts.grid !== false;
   const showWire = Boolean(opts.wireframe) || mode === 'wireframe';
   const showLocators = Boolean(opts.showLocators);
+  const showBounds = Boolean(opts.showBounds);
+  const showPivots = Boolean(opts.showPivots);
+  const uvIssues = mode === 'uv_heatmap' ? findUVIssues(project) : null;
 
   const tris = triangulateProject(project, {
     pose: opts.pose || null,
@@ -220,7 +225,15 @@ export function renderProjectPNG(project, opts = {}) {
           if (z >= depth[idx]) continue;
 
           let r, g, b, a = 255;
-          if (mode === 'normals') {
+          if (mode === 'uv_heatmap' && !tri.forceSolid) {
+            const fKey = `${tri.cube}.${tri.face}`;
+            const hc = uvIssues.overlappingFaces.has(fKey)
+              ? [255, 42, 42]
+              : (uvIssues.mirroredFaces.has(fKey) ? [255, 165, 30] : [98, 110, 128]);
+            r = Math.round(hc[0] * shade);
+            g = Math.round(hc[1] * shade);
+            b = Math.round(hc[2] * shade);
+          } else if (mode === 'normals') {
             r = Math.round((tri.normal[0] * 0.5 + 0.5) * 255);
             g = Math.round((tri.normal[1] * 0.5 + 0.5) * 255);
             b = Math.round((tri.normal[2] * 0.5 + 0.5) * 255);
@@ -319,6 +332,70 @@ export function renderProjectPNG(project, opts = {}) {
         const pa = projectPoint([wp[0] - delta[0], wp[1] - delta[1], wp[2] - delta[2]]);
         const pb = projectPoint([wp[0] + delta[0], wp[1] + delta[1], wp[2] + delta[2]]);
         if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], seatCol, seatBias);
+      }
+    }
+  }
+
+  // Preview-only visible_bounds + collision_box wireframe overlay
+  if (showBounds) {
+    const drawBox = (x0, y0, z0, x1, y1, z1, col, bias = Infinity) => {
+      const c = [
+        [x0, y0, z0], [x1, y0, z0], [x1, y0, z1], [x0, y0, z1],
+        [x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1],
+      ];
+      const edges = [
+        [0, 1], [1, 2], [2, 3], [3, 0],
+        [4, 5], [5, 6], [6, 7], [7, 4],
+        [0, 4], [1, 5], [2, 6], [3, 7],
+      ];
+      for (const [i, j] of edges) {
+        const pa = projectPoint(c[i]);
+        const pb = projectPoint(c[j]);
+        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], col, bias);
+      }
+    };
+    const vb = calculateVisibleBox(project, true);
+    const hw = Math.max(8, (Number(vb[0]) || 1) * 8);
+    const bh = Math.max(16, (Number(vb[1]) || 1) * 16);
+    const cy = (Number(vb[2]) || 0) * 16;
+    drawBox(-hw, cy - bh * 0.5, -hw, hw, cy + bh * 0.5, hw, [255, 210, 60, 185], Infinity);
+
+    const colBox = opts.collisionBox || computeCollisionBox(project);
+    const chw = Math.max(1.6, Number(colBox.width) * 8);
+    const ch = Math.max(3.2, Number(colBox.height) * 16);
+    drawBox(-chw, 0, -chw, chw, ch, chw, [50, 225, 255, 215], Infinity);
+  }
+
+  // Preview-only bone pivot RGB axis gizmos + parent-child hierarchy connectors
+  if (showPivots && project.bones?.length) {
+    const boneMats = computeBoneWorldMatrices(project, opts.pose || null);
+    const worldPivots = new Map();
+    for (const b of project.bones) {
+      const bm = boneMats.get(b.name.toLowerCase());
+      const orig = Array.isArray(b.origin) ? b.origin : [0, 0, 0];
+      const wp = bm ? m4TransformPoint(bm, orig) : orig;
+      worldPivots.set(b.name.toLowerCase(), wp);
+    }
+    const pivBias = opts.pivotsXray === false ? 0.35 : Infinity;
+    for (const b of project.bones) {
+      if (b.parent && worldPivots.has(String(b.parent).toLowerCase())) {
+        const pa = projectPoint(worldPivots.get(String(b.parent).toLowerCase()));
+        const pb = projectPoint(worldPivots.get(b.name.toLowerCase()));
+        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], [220, 232, 255, 190], pivBias);
+      }
+    }
+    const arm = 2.6;
+    const axes = [
+      [[arm, 0, 0], [255, 75, 75, 255]],
+      [[0, arm, 0], [85, 235, 105, 255]],
+      [[0, 0, arm], [80, 155, 255, 255]],
+    ];
+    for (const wp of worldPivots.values()) {
+      const p0 = projectPoint(wp);
+      if (!p0) continue;
+      for (const [d, col] of axes) {
+        const p1 = projectPoint([wp[0] + d[0], wp[1] + d[1], wp[2] + d[2]]);
+        if (p1) drawLine(rgba, depth, width, height, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], col, pivBias);
       }
     }
   }

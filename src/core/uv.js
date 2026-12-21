@@ -542,3 +542,61 @@ export function findBoxUVOverlaps(project) {
   }
   return { overlaps, out_of_bounds_pixels: outOfBounds };
 }
+
+/**
+ * Inspect BOTH Box UV and per-face UV cubes for overlapping UV regions and mirrored/negative-size faces.
+ * Returns Sets of cube face keys (`${cubeName}.${faceName}`) for heatmap rendering and diagnostics.
+ */
+export function findUVIssues(project) {
+  const occupied = new Map();
+  const overlappingFaces = new Set();
+  const mirroredFaces = new Set();
+  const maxW = project.texture_width || 16;
+  const maxH = project.texture_height || 16;
+
+  for (const cube of project.cubes || []) {
+    if (cube.export === false) continue;
+    const faceMap = {};
+    if (cube.box_uv) {
+      const rects = computeBoxUVRects(cube, false);
+      for (const [fName, [u1, v1, u2, v2]] of Object.entries(rects)) {
+        faceMap[fName] = [u1, v1, u2, v2];
+        if (cube.mirror_uv) mirroredFaces.add(`${cube.name}.${fName}`);
+      }
+    } else {
+      for (const [fName, f] of Object.entries(cube.faces || {})) {
+        if (!f || f.enabled === false) continue;
+        const u1 = Number(f.uv?.[0] ?? 0);
+        const v1 = Number(f.uv?.[1] ?? 0);
+        const sw = Number(f.uv_size?.[0] ?? 0);
+        const sh = Number(f.uv_size?.[1] ?? 0);
+        faceMap[fName] = [u1, v1, u1 + sw, v1 + sh];
+        if (sw < 0 || sh < 0 || cube.mirror_uv) {
+          mirroredFaces.add(`${cube.name}.${fName}`);
+        }
+      }
+    }
+
+    for (const [fName, [u1, v1, u2, v2]] of Object.entries(faceMap)) {
+      const minX = Math.max(0, Math.floor(Math.min(u1, u2)));
+      const maxX = Math.min(maxW, Math.ceil(Math.max(u1, u2)));
+      const minY = Math.max(0, Math.floor(Math.min(v1, v2)));
+      const maxY = Math.min(maxH, Math.ceil(Math.max(v1, v2)));
+      const faceKey = `${cube.name}.${fName}`;
+      for (let y = minY; y < maxY; y++) {
+        for (let x = minX; x < maxX; x++) {
+          const pk = `${x},${y}`;
+          const prev = occupied.get(pk);
+          if (prev && prev.uuid !== cube.uuid) {
+            overlappingFaces.add(prev.key);
+            overlappingFaces.add(faceKey);
+          } else if (!prev) {
+            occupied.set(pk, { uuid: cube.uuid, key: faceKey });
+          }
+        }
+      }
+    }
+  }
+
+  return { overlappingFaces, mirroredFaces };
+}

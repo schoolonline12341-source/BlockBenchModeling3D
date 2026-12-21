@@ -33,6 +33,8 @@ import { roundNum } from './math.js';
 import { optimizeFaces } from './optimize.js';
 import { stitchTextures } from './texture-stitch.js';
 import { bakeAnimation, easeVectorAt } from './bake.js';
+import { buildBehaviorPackArtifacts } from './behavior-pack.js';
+import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, setupRigSlots } from './mob-presets.js';
 import { getEasing } from './easing.js';
 import { bakeTwoBoneIK } from './ik.js';
 
@@ -200,7 +202,7 @@ function collectBoneSubtree(project, rootName) {
 }
 
 function deriveMirroredName(orig, rootName, newRootName) {
-  if (orig === rootName) return newRootName;
+  if (rootName && newRootName && orig === rootName) return newRootName;
   if (orig.startsWith('left_') || orig.startsWith('left')) {
     const swapped = orig.replace(/^left/, 'right');
     if (swapped !== orig) return swapped;
@@ -209,8 +211,14 @@ function deriveMirroredName(orig, rootName, newRootName) {
     const swapped = orig.replace(/^right/, 'left');
     if (swapped !== orig) return swapped;
   }
+  if (orig.startsWith('Left')) return orig.replace(/^Left/, 'Right');
+  if (orig.startsWith('Right')) return orig.replace(/^Right/, 'Left');
   if (orig.includes('_L')) return orig.replace('_L', '_R');
   if (orig.includes('_R')) return orig.replace('_R', '_L');
+  if (orig.includes('_l')) return orig.replace('_l', '_r');
+  if (orig.includes('_r')) return orig.replace('_r', '_l');
+  if (/L$/.test(orig) && orig.length > 1) return orig.replace(/L$/, 'R');
+  if (/R$/.test(orig) && orig.length > 1) return orig.replace(/R$/, 'L');
   return `${orig}_mirrored`;
 }
 
@@ -255,7 +263,7 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
   const subtree = collectBoneSubtree(project, boneName);
   if (subtree.length === 0) throw new Error(`Bone '${boneName}' not found`);
   const actualRoot = subtree[0].name;
-  const targetRoot = newName || (mirrorX ? deriveMirroredName(actualRoot, actualRoot, `${actualRoot}_mirrored`) : `${actualRoot}_copy`);
+  const targetRoot = newName || (mirrorX ? deriveMirroredName(actualRoot, null, null) : `${actualRoot}_copy`);
   if (project.bones.some((b) => b.name.toLowerCase() === targetRoot.toLowerCase())) {
     throw new Error(`Target bone '${targetRoot}' already exists`);
   }
@@ -285,6 +293,7 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
     const mappedParent = sbLower === actualRoot.toLowerCase()
       ? (opts.parent !== undefined ? opts.parent : sb.parent)
       : (boneNameMap.get((sb.parent || '').toLowerCase()) || sb.parent);
+    const flipUV = mirrorX && opts.mirrorUV !== false;
     const nb = createBone({
       name: boneNameMap.get(sbLower),
       parent: mappedParent,
@@ -292,7 +301,7 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
       rotation: mirrorX ? [sb.rotation[0], -sb.rotation[1], -sb.rotation[2]] : [...sb.rotation],
       binding: sb.binding,
       material: sb.material,
-      mirror_uv: mirrorX ? !sb.mirror_uv : sb.mirror_uv,
+      mirror_uv: flipUV ? !sb.mirror_uv : sb.mirror_uv,
       reset: sb.reset,
       inflate: sb.inflate,
       export: sb.export !== false,
@@ -316,8 +325,8 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
         inflate: c.inflate,
         box_uv: c.box_uv,
         uv_offset: [...(c.uv_offset || [0, 0])],
-        mirror_uv: mirrorX ? !c.mirror_uv : c.mirror_uv,
-        faces: (mirrorX && !c.box_uv) ? mirrorPerFaceUVs(c.faces) : structuredClone(c.faces),
+        mirror_uv: flipUV ? !c.mirror_uv : c.mirror_uv,
+        faces: (flipUV && !c.box_uv) ? mirrorPerFaceUVs(c.faces) : structuredClone(c.faces),
         export: c.export !== false,
       });
       project.cubes.push(nc);
@@ -393,8 +402,8 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
 /**
  * Mirror all bones/cubes/locators in a bone subtree recursively across the X=0 plane.
  */
-export function mirrorBoneAcrossX(project, boneName, newName) {
-  return duplicateBoneSubtree(project, boneName, newName, { mirror: true });
+export function mirrorBoneAcrossX(project, boneName, newName, opts = {}) {
+  return duplicateBoneSubtree(project, boneName, newName, { mirror: true, mirrorUV: opts.mirrorUV });
 }
 
 function ensureAnimation(project, animName) {
@@ -543,7 +552,26 @@ export function applyProjectOp(project, op) {
     case 'duplicate_bone':
       return duplicateBoneSubtree(project, op.bone || op.name, op.new_name, { mirror: false, parent: op.parent });
     case 'mirror_bone':
-      return mirrorBoneAcrossX(project, op.bone || op.name, op.new_name);
+      return mirrorBoneAcrossX(project, op.bone || op.name, op.new_name, { mirrorUV: op.mirror_uv !== false });
+    case 'mirror_bones': {
+      const list = Array.isArray(op.bones)
+        ? op.bones
+        : (op.bone || op.name ? [op.bone || op.name] : []);
+      if (list.length === 0) throw new Error('mirror_bones requires `bones` array or `bone` name');
+      const results = list.map((item) => {
+        if (typeof item === 'string') {
+          return mirrorBoneAcrossX(project, item, undefined, { mirrorUV: op.mirror_uv !== false });
+        }
+        return mirrorBoneAcrossX(project, item.bone || item.name, item.new_name, {
+          mirrorUV: item.mirror_uv !== undefined ? Boolean(item.mirror_uv) : op.mirror_uv !== false,
+        });
+      });
+      return { mirrored_groups: results.length, results };
+    }
+    case 'apply_animation_preset':
+      return applyAnimationPreset(project, op);
+    case 'setup_rig_slots':
+      return setupRigSlots(project, op);
     case 'add_cube': {
       const parentBone = op.bone
         ? project.bones.find((b) => b.name.toLowerCase() === String(op.bone).toLowerCase())
@@ -1223,12 +1251,13 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
   }
 
   // Real Bedrock RP manifest.json (format_version 2, type: resources, min_engine_version)
+  const headerUuid = opts.headerUuid || randomUUID();
   const manifest = {
     format_version: 2,
     header: {
       name: opts.packName || `${workProj.name || id} Resource Pack`,
       description: opts.description || `Generated by bedrock-bb for ${geoId}`,
-      uuid: opts.headerUuid || randomUUID(),
+      uuid: headerUuid,
       version: [1, 0, 0],
       min_engine_version: [1, 20, 0],
     },
@@ -1282,6 +1311,20 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
   }, null, 2) + '\n';
 
   const namespaceId = opts.entityIdentifier || `custom:${id}`;
+  const bpBundle = opts.includeBehaviorPack
+    ? buildBehaviorPackArtifacts(workProj, {
+        name: id,
+        entityIdentifier: namespaceId,
+        resourcePackUuid: headerUuid,
+        health: opts.health,
+        movementSpeed: opts.movementSpeed,
+        spawnEggBase: opts.spawnEggBase,
+        spawnEggOverlay: opts.spawnEggOverlay,
+        families: opts.families,
+        populationControl: opts.populationControl,
+        description: opts.description,
+      })
+    : null;
   const desc = {
     identifier: namespaceId,
     materials: { default: 'entity_alphatest' },
@@ -1289,6 +1332,9 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
     geometry: { default: geoId },
     render_controllers: [rcName],
   };
+  if (bpBundle) {
+    desc.spawn_egg = bpBundle.spawnEgg;
+  }
   if (Object.keys(animMap).length > 0) {
     desc.animations = animMap;
   }
@@ -1302,6 +1348,11 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
       format_version: '1.10.0',
       'minecraft:client_entity': { description: desc },
     }, null, 2) + '\n';
+  }
+  if (bpBundle) {
+    for (const [rel, content] of Object.entries(bpBundle.files)) {
+      artifacts[`behavior_pack/${rel}`] = content;
+    }
   }
 
   if (opts.includeExports !== false) {

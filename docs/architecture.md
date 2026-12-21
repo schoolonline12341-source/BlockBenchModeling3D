@@ -1,6 +1,6 @@
 # Architecture
 
-`bedrock-bb` (`v1.6.0`) is a clean-room, headless, zero-runtime-dependency recreation of Blockbench's **Bedrock Model** subsystem (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `voxel_shape`, Bedrock animations, animation controllers, and Bedrock `.bbmodel`).
+`bedrock-bb` (`v1.7.0`) is a clean-room, headless, zero-runtime-dependency recreation of Blockbench's **Bedrock Model** subsystem (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `voxel_shape`, Behavior Pack entity skeletons, Bedrock animations, animation controllers, and Bedrock `.bbmodel`).
 
 ## Layers
 
@@ -8,7 +8,9 @@
    - `math.js`: Right-handed Y-up math, column-major 4×4 matrices, intrinsic `ZYX` Euler order (matching Blockbench), pivot transforms, Catmull-Rom/cubic Bezier interpolation, and Bedrock X/Y flip helpers.
    - `model.js`: Canonical internal graph (`bones`, `cubes`, `locators`, `null_objects`, `texture_meshes`, `bounding_boxes`, `display_transforms`, `textures`, `animations`, `animation_controllers`), automatic `format_version` escalation, and `visible_box` calculation.
    - `json-safe.js`: BOM-safe JSONC loader (`//`, `/* */`, trailing commas).
-   - `uv.js`: Exact Bedrock Box UV net with `mirror_uv` east/west swap, `bakeBoxUVIntoFaces`, `dilateTextureGutters`, deterministic shelf atlas packer (power-of-two sizing, optional padding & `gutter_dilation`, pixel-preserving texture remap), UV overlap/OOB detector, and PNG template sheet generator.
+   - `uv.js`: Exact Bedrock Box UV net with `mirror_uv` east/west swap, `bakeBoxUVIntoFaces`, `dilateTextureGutters`, deterministic shelf atlas packer (power-of-two sizing, optional padding & `gutter_dilation`, pixel-preserving texture remap), UV overlap/OOB detector (`findBoxUVOverlaps`, `findUVIssues`), and PNG template sheet generator.
+   - `behavior-pack.js`: Bedrock Behavior Pack skeleton generator (`buildBehaviorPackArtifacts`, `computeCollisionBox`) emitting `manifest.json` (`type: "data"` + RP UUID dependency), `entities/<id>.json` (`minecraft:collision_box`, health, movement, AI goals, auto `rideable` seat), `loot_tables/`, `spawn_rules/`, and paired `spawn_egg` colors.
+   - `mob-presets.js`: Standard Bedrock Molang animation presets (`head_look`, `walk_legs`, `idle_breathe`, `wing_flap`, `tail_wag`) and rig slot helpers (`humanoid_rig`, `held_item_slots`, `armor_slots`).
    - `texture-stitch.js`: Multi-texture atlas stitcher with Box UV baking, linear UV remap, negative `uv_size`/rotation preservation, and rollback on unmatched cubes.
    - `optimize.js`: Same-bone full-coverage union face culling (`optimizeFaces`, opt-in `convert_box_uv`).
    - `molang.js`: Zero-`eval` recursive-descent tokenizer, parser, validator, sign inverter (`invertMolang`), multi-statement script runner (`evalMolangScript`), and step/depth-bounded evaluator with degree-based trig.
@@ -31,7 +33,7 @@
      - `bbmodel.js`: Bedrock-only `.bbmodel` import/export (v4.x inline outliner + v5.0 `groups[]`/`animations[]`/`animation_controllers[]`).
      - `exporters.js`: Cube & `texture_meshes` triangulation + Wavefront OBJ (+ MTL), Binary/ASCII STL, embedded glTF 2.0.
    - `validator.js`: Headless Bedrock validator suite (`cube_size_limit`, `bedrock_binding`, `box_uv`, `zero_wide_uv_faces`, `texture_names`, `catmullrom_keyframes`, `invalid_interpolation`, `entity_format_scope`, `orphan_null_object`, `duplicate_locator`, bone cycles, duplicate/missing parents, Molang syntax).
-   - `renderer.js`: Two-pass Z-buffered software 3D rasterizer outputting PNG (`shaded`, `textured`, `normals`, `wireframe`, depth-tested locators/`locators_xray`, preview-only seat crosshair, tinted reference geometry, treadmill grid scroll, animated poses).
+   - `renderer.js`: Two-pass Z-buffered software 3D rasterizer outputting PNG (`shaded`, `textured`, `normals`, `wireframe`, `uv_heatmap`, depth-tested locators/`locators_xray`, preview-only seat crosshair, tinted reference geometry, treadmill grid scroll, `visible_bounds`/`collision_box` wireframes, bone pivot RGB gizmos & hierarchy connectors, animated poses).
    - `png.js`: Minimal RGBA 8-bit PNG encoder/decoder backed by `node:zlib` + CRC32.
    - `ops.js`: Preset generators (`empty`, `humanoid`, `block`, `crate`, `sword`), declarative edit ops (including `stitch_textures`, `optimize_faces`, `snap_to_grid`, `rename_bones`, `bake_animation`, `apply_easing`), X-plane mirroring, pack artifact export, deterministic model diff, and bounded Undo/Redo history.
    - `rust-bridge.js`: Optional JSON-over-stdin/stdout bridge to `rust/bedrock-core/target/release/bedrock-core` with transparent fallback to the Node.js engine.
