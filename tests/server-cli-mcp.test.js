@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
 import { execFileSync, spawn } from 'node:child_process';
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -51,7 +51,7 @@ test('security helpers block path traversal, dotfiles, symlink escapes, and fore
     symlinkSync(join(outside, 'secret.json'), join(tmp, 'link.json'));
     writeFileSync(join(tmp, 'ok.json'), '{}');
 
-    assert.equal(resolveJailedPath(tmp, 'ok.json', { mustBeFile: true }), resolve(tmp, 'ok.json'));
+    assert.equal(resolveJailedPath(tmp, 'ok.json', { mustBeFile: true }), realpathSync(resolve(tmp, 'ok.json')));
     assert.throws(() => resolveJailedPath(tmp, '../etc/passwd'));
     assert.throws(() => resolveJailedPath(tmp, '/etc/passwd'));
     assert.throws(() => resolveJailedPath(tmp, '.env'));
