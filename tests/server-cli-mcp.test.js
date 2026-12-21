@@ -511,7 +511,7 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
   // F20 + F22 CLI smoke: strict --anim-name fails clearly; `engine` reports node honestly
   const eng = JSON.parse(execFileSync(process.execPath, [CLI, 'engine'], { encoding: 'utf8' }));
   assert.equal(eng.engine, 'node');
-  assert.equal(eng.version, '1.7.0');
+  assert.equal(eng.version, '1.8.0');
   assert.equal(eng.rust_accelerator_active, false);
   const tmpOut = join(tmpdir(), `bb-bad-anim-${Date.now()}.png`);
   assert.throws(() => {

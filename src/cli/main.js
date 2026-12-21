@@ -27,6 +27,10 @@ import {
   parseAnyBedrockJSON,
   serializeProjectForPath,
 } from '../core/ops.js';
+import { validateFullPack } from '../core/pack-validator.js';
+import { buildMcaddonBuffer } from '../core/zip.js';
+import { createCreatureTemplate } from '../core/creature-templates.js';
+import { buildMobPack, createMobProject, savePackArtifacts } from '../core/mob-project.js';
 import { describeCubeUVMap, inspectTexture, loadTextureFromFile, parseColor, runPaintPipeline } from '../core/painter.js';
 import { buildBehaviorPackArtifacts } from '../core/behavior-pack.js';
 import { stitchTextures } from '../core/texture-stitch.js';
@@ -131,8 +135,11 @@ Usage:
   bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
   bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--env '{}']
   bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--geometry NAME | --geo-index N] [--texture tex.png] [--pack-uv] [--ascii] [-o out]
-  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
-  bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB]
+  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--with-assets] [--runtime-only] [--mcaddon out.mcaddon] [--with-test-fn] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--mob-config config.json] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
+  bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--with-test-fn]
+  bedrock-bb validate-pack <dir> [--target-version 1.21.0]
+  bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [--identifier NAME] -o out.geo.json
+  bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only]
   bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--time SEC]
   bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
@@ -160,7 +167,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.7.0',
+      version: '1.8.0',
       engine: 'node',
       node: process.version,
       rust_accelerator_active: false,
@@ -421,32 +428,100 @@ export async function runCLI(argv = process.argv.slice(2)) {
     return 0;
   }
 
+  if (cmd === 'validate-pack') {
+    const dir = positionals[1];
+    if (!dir) throw new Error('Usage: bedrock-bb validate-pack <dir> [--target-version 1.21.0]');
+    const report = validateFullPack(resolve(dir), { targetVersion: flags['target-version'] || '1.21.0' });
+    process.stdout.write(JSON.stringify(report, null, 2) + '\n');
+    return report.valid ? 0 : 1;
+  }
+
+  if (cmd === 'create-creature') {
+    const template = positionals[1];
+    if (!template) throw new Error('Usage: bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [-o out.geo.json]');
+    const proj = createCreatureTemplate(template, flags.identifier || null);
+    const outJson = JSON.stringify(compileBedrockGeometry(proj), null, 2) + '\n';
+    if (flags.out) {
+      writeFileEnsureDir(flags.out, outJson);
+      process.stdout.write(JSON.stringify({ saved: flags.out, template, summary: getProjectSummary(proj) }, null, 2) + '\n');
+    } else {
+      process.stdout.write(outJson);
+    }
+    return 0;
+  }
+
+  if (cmd === 'mob-build') {
+    const cfgPath = positionals[1];
+    if (!cfgPath) throw new Error('Usage: bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only]');
+    const cfg = readJsonFile(cfgPath);
+    const mob = createMobProject(cfg);
+    const built = buildMobPack(mob, {
+      runtimeOnly: Boolean(flags['runtime-only']),
+      buildMcaddon: Boolean(flags.mcaddon),
+    });
+    const written = flags['out-dir'] ? savePackArtifacts(built.artifacts, resolve(flags['out-dir'])) : [];
+    if (flags.mcaddon && built.mcaddon) {
+      writeFileEnsureDir(resolve(flags.mcaddon), built.mcaddon);
+    }
+    process.stdout.write(JSON.stringify({
+      name: mob.name,
+      entity_identifier: mob.entityIdentifier,
+      out_dir: flags['out-dir'] || null,
+      mcaddon: flags.mcaddon ? { path: flags.mcaddon, bytes: built.mcaddon?.length || 0 } : null,
+      validation: built.validation,
+      files: written,
+    }, null, 2) + '\n');
+    return built.validation.valid ? 0 : 1;
+  }
+
   if (cmd === 'export-pack') {
     const file = positionals[1];
     const outDir = flags['out-dir'] || flags.out;
-    if (!file || !outDir) throw new Error('Usage: bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir>');
+    if (!file || (!outDir && !flags.mcaddon)) throw new Error('Usage: bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--mcaddon out.mcaddon]');
     const project = parseAnyBedrockJSON(readJsonFile(file));
     const texPng = flags.texture ? readFileSync(resolve(flags.texture)) : null;
+    const mobCfg = flags['mob-config'] ? readJsonFile(flags['mob-config']) : {};
+    const runtimeOnly = Boolean(flags['runtime-only']);
     const artifacts = buildBedrockPackArtifacts(project, {
-      name: flags.name || project.identifier,
+      name: flags.name || mobCfg.name || project.identifier,
+      displayName: mobCfg.displayName,
       texturePng: texPng,
-      includeExports: !flags['no-exports'],
-      includeTurnaround: !flags['no-turnaround'],
+      runtimeOnly,
+      includeExports: !runtimeOnly && !flags['no-exports'],
+      includeTurnaround: !runtimeOnly && !flags['no-turnaround'],
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
-      includeBehaviorPack: Boolean(flags['with-bp']),
-      entityIdentifier: flags['entity-id'],
-      health: flags.health !== undefined ? Number(flags.health) : undefined,
-      movementSpeed: flags.speed !== undefined ? Number(flags.speed) : undefined,
-      spawnEggBase: flags['egg-base'],
-      spawnEggOverlay: flags['egg-overlay'],
+      includeBehaviorPack: Boolean(flags['with-bp'] || flags.mcaddon || flags.archetype || mobCfg.behavior),
+      includeAssets: Boolean(flags['with-assets'] || flags.mcaddon || mobCfg.rpAssets),
+      rpAssets: mobCfg.rpAssets,
+      clientEntity: mobCfg.clientEntity,
+      renderController: mobCfg.renderController,
+      archetype: flags.archetype || mobCfg.archetype,
+      behavior: { ...(mobCfg.behavior || {}), ...(flags.movement ? { movement: flags.movement } : {}) },
+      spawnRules: mobCfg.spawnRules,
+      lootTable: mobCfg.lootTable,
+      includeTestFunction: Boolean(flags['with-test-fn'] || mobCfg.includeTestFunction),
+      entityIdentifier: flags['entity-id'] || mobCfg.entityIdentifier,
+      health: flags.health !== undefined ? Number(flags.health) : mobCfg.health,
+      movementSpeed: flags.speed !== undefined ? Number(flags.speed) : mobCfg.movementSpeed,
+      spawnEggBase: flags['egg-base'] || mobCfg.spawnEggBase,
+      spawnEggOverlay: flags['egg-overlay'] || mobCfg.spawnEggOverlay,
     });
-    const written = [];
-    for (const [rel, data] of Object.entries(artifacts)) {
-      writeFileEnsureDir(resolve(outDir, rel), data);
-      written.push({ path: rel, bytes: Buffer.byteLength(data) });
+    const written = outDir ? savePackArtifacts(artifacts, resolve(outDir)) : [];
+    let mcaddonInfo = null;
+    if (flags.mcaddon) {
+      const rpFiles = {};
+      const bpFiles = {};
+      for (const [k, v] of Object.entries(artifacts)) {
+        if (k.startsWith('behavior_pack/')) bpFiles[k.slice('behavior_pack/'.length)] = v;
+        else rpFiles[k] = v;
+      }
+      const mcBuf = buildMcaddonBuffer({ name: flags.name || project.identifier, rpFiles, bpFiles });
+      writeFileEnsureDir(resolve(flags.mcaddon), mcBuf);
+      mcaddonInfo = { path: flags.mcaddon, bytes: mcBuf.length };
     }
-    process.stdout.write(JSON.stringify({ out_dir: outDir, files: written }, null, 2) + '\n');
+    const validation = validateFullPack(artifacts);
+    process.stdout.write(JSON.stringify({ out_dir: outDir || null, mcaddon: mcaddonInfo, validation, files: written }, null, 2) + '\n');
     return 0;
   }
 
@@ -458,6 +533,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const bp = buildBehaviorPackArtifacts(project, {
       name: flags.name || project.identifier,
       entityIdentifier: flags['entity-id'],
+      archetype: flags.archetype,
+      behavior: flags.movement ? { movement: flags.movement } : undefined,
+      includeTestFunction: Boolean(flags['with-test-fn']),
       health: flags.health !== undefined ? Number(flags.health) : undefined,
       movementSpeed: flags.speed !== undefined ? Number(flags.speed) : undefined,
       spawnEggBase: flags['egg-base'],
@@ -474,6 +552,10 @@ export async function runCLI(argv = process.argv.slice(2)) {
       collision_box: bp.collision_box,
       spawn_egg: bp.spawnEgg,
       has_rideable_seat: bp.has_rideable_seat,
+      movement: bp.movement,
+      archetype: bp.archetype,
+      component_groups: bp.component_groups,
+      events: bp.events,
       files: written,
     }, null, 2) + '\n');
     return 0;

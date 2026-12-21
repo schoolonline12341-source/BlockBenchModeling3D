@@ -37,6 +37,8 @@ import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
 import { validateProject } from '../core/validator.js';
+import { validateFullPack } from '../core/pack-validator.js';
+import { buildMcaddonBuffer } from '../core/zip.js';
 import { resolveJailedPath } from '../server/security.js';
 
 const ALLOWED_WORKSPACE_EXT = new Set(['.json', '.bbmodel', '.obj', '.mtl', '.stl', '.gltf', '.png']);
@@ -95,11 +97,11 @@ const TOOLS = [
   },
   {
     name: 'bedrock_preset_create',
-    description: 'Create a starter Bedrock model. `empty`, `humanoid`, `crate`, and `sword` create `bedrock` entity geometry; `block` creates `bedrock_block` block-model geometry (`item_display_transforms` apply to block models). Saves `.bbmodel` when output_path ends in `.bbmodel` or Bedrock `.geo.json` otherwise.',
+    description: 'Create a starter Bedrock model or creature template (`empty`, `humanoid`, `crate`, `sword`, `block`, `quadruped`, `dragon`, `bird`, `fish`, `serpent`, `spider`, `small_biped`). Saves `.bbmodel` when output_path ends in `.bbmodel` or Bedrock `.geo.json` otherwise.',
     inputSchema: {
       type: 'object',
       properties: {
-        preset: { type: 'string', enum: ['empty', 'humanoid', 'block', 'crate', 'sword'] },
+        preset: { type: 'string', enum: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'] },
         identifier: { type: 'string' },
         output_path: { type: 'string' },
       },
@@ -107,11 +109,11 @@ const TOOLS = [
   },
   {
     name: 'bedrock_create',
-    description: 'Build a complete Bedrock model from scratch in one shot (optional preset, declarative geometry/shape ops, auto UV pack, optional paint_ops). Saves `.bbmodel` (with embedded PNG + cube names) when output_path ends in `.bbmodel`.',
+    description: 'Build a complete Bedrock model from scratch in one shot (optional preset/creature template, declarative geometry/shape ops, auto UV pack, optional paint_ops). Saves `.bbmodel` (with embedded PNG + cube names) when output_path ends in `.bbmodel`.',
     inputSchema: {
       type: 'object',
       properties: {
-        preset: { type: 'string', enum: ['empty', 'humanoid', 'block', 'crate', 'sword'] },
+        preset: { type: 'string', enum: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'] },
         identifier: { type: 'string' },
         format: { type: 'string', enum: ['bedrock', 'bedrock_block'] },
         texture_width: { type: 'number' },
@@ -138,12 +140,14 @@ const TOOLS = [
   },
   {
     name: 'bedrock_validate',
-    description: 'Validate a Bedrock model, `.bbmodel`, animation, or animation controller file.',
+    description: 'Validate a Bedrock model, `.bbmodel`, animation, animation controller file, or an entire RP+BP pack directory via `pack_dir`.',
     inputSchema: {
       type: 'object',
       properties: {
         path: { type: 'string' },
         model: { type: 'object' },
+        pack_dir: { type: 'string', description: 'Optional jailed RP+BP pack directory to run whole-pack validation.' },
+        target_version: { type: 'string', description: 'Target Minecraft Bedrock version for pack validation (default 1.21.0).' },
       },
     },
   },
@@ -296,7 +300,17 @@ const TOOLS = [
         name: { type: 'string' },
         include_exports: { type: 'boolean' },
         include_turnaround: { type: 'boolean' },
-        include_behavior_pack: { type: 'boolean', description: 'Also emit a matching Behavior Pack skeleton under behavior_pack/ (manifest, entities, loot table stub, spawn rules stub) and link spawn_egg colors.' },
+        include_behavior_pack: { type: 'boolean', description: 'Also emit a matching Behavior Pack under behavior_pack/ (manifest, entities, loot table, spawn rules) and link spawn_egg.' },
+        include_assets: { type: 'boolean', description: 'Also emit sounds, particle assets, custom materials, texts/en_US.lang, spawn-egg item texture, and 64x64 pack_icon.png.' },
+        runtime_only: { type: 'boolean', description: 'Exclude source/*.bbmodel, exports/*, and previews/* so only runtime Bedrock files are emitted.' },
+        mcaddon_path: { type: 'string', description: 'Optional jailed path to write a clean runtime-only .mcaddon ZIP archive.' },
+        archetype: { type: 'string', description: 'Optional BP mob archetype: passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob.' },
+        behavior: { type: 'object', description: 'Optional declarative BP behavior config (movement, attack, targetFamilies, breed, tame, anger, saddle, variants, boss, etc.).' },
+        spawn_rules: { type: 'object', description: 'Optional spawn_rules config (biomes, brightness, weight, herd, surface/underground).' },
+        loot_table: { type: 'object', description: 'Optional loot_table config (pools or drops[]).' },
+        client_entity: { type: 'object', description: 'Optional client entity overrides (geometry, textures, materials, scripts, particle_effects, sound_effects).' },
+        render_controller: { type: 'object', description: 'Optional render controller overrides (arrays, geometry, materials, textures, part_visibility, overlay_color).' },
+        include_test_function: { type: 'boolean', description: 'Emit BP functions/test_<id>.mcfunction summon helper.' },
         entity_identifier: { type: 'string', description: 'Entity namespace identifier (default custom:<name>).' },
         health: { type: 'number', description: 'Behavior Pack minecraft:health max value (default 20).' },
         movement_speed: { type: 'number', description: 'Behavior Pack minecraft:movement value (default 0.25).' },
@@ -555,6 +569,9 @@ function callTool(name, args, workspaceRoot) {
       });
     }
     case 'bedrock_validate': {
+      if (args.pack_dir) {
+        return wrapResult(validateFullPack(resolveJailedPath(workspaceRoot, args.pack_dir), { targetVersion: args.target_version || '1.21.0' }));
+      }
       const project = loadModel(args, workspaceRoot);
       return wrapResult({ summary: getProjectSummary(project), validation: validateProject(project) });
     }
@@ -773,9 +790,18 @@ function callTool(name, args, workspaceRoot) {
       const artifacts = buildBedrockPackArtifacts(project, {
         name: args.name || project.identifier,
         texturePng: texPng,
-        includeExports: args.include_exports !== false,
-        includeTurnaround: args.include_turnaround !== false,
-        includeBehaviorPack: Boolean(args.include_behavior_pack),
+        runtimeOnly: Boolean(args.runtime_only),
+        includeExports: !args.runtime_only && args.include_exports !== false,
+        includeTurnaround: !args.runtime_only && args.include_turnaround !== false,
+        includeBehaviorPack: Boolean(args.include_behavior_pack || args.mcaddon_path || args.archetype || args.behavior),
+        includeAssets: Boolean(args.include_assets || args.mcaddon_path),
+        archetype: args.archetype,
+        behavior: args.behavior,
+        spawnRules: args.spawn_rules,
+        lootTable: args.loot_table,
+        clientEntity: args.client_entity,
+        renderController: args.render_controller,
+        includeTestFunction: Boolean(args.include_test_function),
         entityIdentifier: args.entity_identifier,
         health: args.health,
         movementSpeed: args.movement_speed,
@@ -790,7 +816,20 @@ function callTool(name, args, workspaceRoot) {
         writeJailed(workspaceRoot, targetRel, data);
         written.push({ path: targetRel, bytes: Buffer.byteLength(data) });
       }
-      return wrapResult({ out_dir: args.out_dir, files: written });
+      let mcaddon = null;
+      if (args.mcaddon_path) {
+        const rpFiles = {};
+        const bpFiles = {};
+        for (const [k, v] of Object.entries(artifacts)) {
+          if (k.startsWith('behavior_pack/')) bpFiles[k.slice('behavior_pack/'.length)] = v;
+          else rpFiles[k] = v;
+        }
+        const mcBuf = buildMcaddonBuffer({ name: args.name || project.identifier, rpFiles, bpFiles });
+        writeJailed(workspaceRoot, args.mcaddon_path, mcBuf);
+        mcaddon = { path: args.mcaddon_path, bytes: mcBuf.length };
+      }
+      const validation = validateFullPack(artifacts);
+      return wrapResult({ out_dir: args.out_dir, mcaddon, validation, files: written });
     }
     case 'bedrock_render_png': {
       const project = loadModel(args, workspaceRoot);
@@ -983,7 +1022,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.7.0',
+              version: '1.8.0',
               engine: 'node',
             },
           },

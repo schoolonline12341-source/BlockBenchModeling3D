@@ -1,6 +1,6 @@
 # Architecture
 
-`bedrock-bb` (`v1.7.0`) is a clean-room, zero-runtime-dependency **headless Minecraft Bedrock modeling engine** for CLI pipelines, CI, and AI coding agents (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `voxel_shape`, Behavior Pack entity skeletons, Bedrock animations, animation controllers, and Bedrock `.bbmodel`). It is not an interactive GUI editor; the web page at `/` is a lightweight preview inspector.
+`bedrock-bb` (`v1.8.0`) is a clean-room, zero-runtime-dependency **headless Minecraft Bedrock mob builder & modeling engine** for CLI pipelines, CI, and AI coding agents (`bedrock`, `bedrock_block`, `bedrock_old`, `client_entity`, `render_controllers`, `voxel_shape`, full Behavior Pack entities, `spawn_rules`, `loot_tables`, RP assets, `.mcaddon` archives, animations, animation controllers, and Bedrock `.bbmodel`). It is not an interactive GUI editor; the web page at `/` is a lightweight preview inspector.
 
 ## Layers
 

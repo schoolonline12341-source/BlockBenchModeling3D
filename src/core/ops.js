@@ -27,14 +27,25 @@ import { isBBModel, parseBBModel, compileBBModel, extractEmbeddedTexturePNG, att
 import { decodePNG } from './png.js';
 import { exportGLTF, exportOBJ, exportSTL, generateMTL } from './codecs/exporters.js';
 import { renderContactSheetPNG } from './renderer.js';
-import { bakeBoxUVIntoFaces, packUVAtlas } from './uv.js';
+import { bakeBoxUVIntoFaces, generateTemplateTexture, packUVAtlas } from './uv.js';
 import { applyShapeBuilder } from './shapes.js';
 import { roundNum } from './math.js';
 import { optimizeFaces } from './optimize.js';
 import { stitchTextures } from './texture-stitch.js';
 import { bakeAnimation, easeVectorAt } from './bake.js';
 import { buildBehaviorPackArtifacts } from './behavior-pack.js';
-import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, setupRigSlots } from './mob-presets.js';
+import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, buildMobStateController, setupRigSlots } from './mob-presets.js';
+import { CREATURE_TEMPLATES, createCreatureTemplate } from './creature-templates.js';
+import { buildClientEntityJSON, buildRenderControllerJSON } from './codecs/client-entity.js';
+import {
+  buildAttachableJSON,
+  buildCustomMaterials,
+  buildLangAssets,
+  buildPackIconPNG,
+  buildParticleAsset,
+  buildSoundAssets,
+  buildSpawnEggItemAsset,
+} from './rp-assets.js';
 import { getEasing } from './easing.js';
 import { bakeTwoBoneIK } from './ik.js';
 
@@ -65,6 +76,9 @@ export function parseAnyBedrockJSON(json, opts = {}) {
  * Generate clean starter Bedrock templates (`empty`, `humanoid`, `block`, `crate`, `sword`).
  */
 export function createPresetProject(preset = 'humanoid', identifier = null) {
+  if (CREATURE_TEMPLATES.includes(String(preset || '').toLowerCase())) {
+    return createCreatureTemplate(preset, identifier);
+  }
   if (preset === 'empty') {
     const p = createProject({
       format: 'bedrock',
@@ -908,6 +922,9 @@ export function applyProjectOp(project, op) {
       else ctrl.states.push(entry);
       return entry;
     }
+    case 'add_state_controller': {
+      return buildMobStateController(project, op);
+    }
     case 'pack_uv':
       return packUVAtlas(project, op);
     case 'stitch_textures': {
@@ -1242,9 +1259,12 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
   const id = String(opts.name || workProj.identifier || 'model').replace(/[^a-zA-Z0-9._-]/g, '_');
   const geoId = `geometry.${String(workProj.identifier || id).replace(/^geometry\./, '')}`;
   const artifacts = {};
-  const texPng = opts.texturePng
+  let texPng = opts.texturePng
     ? (Buffer.isBuffer(opts.texturePng) ? opts.texturePng : Buffer.from(opts.texturePng))
     : extractEmbeddedTexturePNG(workProj);
+  if (!texPng && opts.includeAssets && (workProj.cubes || []).length > 0) {
+    texPng = generateTemplateTexture(workProj, { scale: 1, background: true }).png;
+  }
 
   if (texPng) {
     attachEmbeddedTexturePNG(workProj, texPng, `${id}.png`);
@@ -1298,17 +1318,12 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
     }
   }
 
-  const rcName = `controller.render.${id}`;
-  artifacts[`render_controllers/${id}.render_controllers.json`] = JSON.stringify({
-    format_version: '1.8.0',
-    render_controllers: {
-      [rcName]: {
-        geometry: 'Geometry.default',
-        materials: [{ '*': 'Material.default' }],
-        textures: ['Texture.default'],
-      },
-    },
-  }, null, 2) + '\n';
+  const rcName = opts.renderController?.controllerName || `controller.render.${id}`;
+  artifacts[`render_controllers/${id}.render_controllers.json`] = JSON.stringify(
+    buildRenderControllerJSON({ name: id, controllerName: rcName, ...(opts.renderController || {}) }),
+    null,
+    2,
+  ) + '\n';
 
   const namespaceId = opts.entityIdentifier || `custom:${id}`;
   const bpBundle = opts.includeBehaviorPack
@@ -1323,31 +1338,110 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
         families: opts.families,
         populationControl: opts.populationControl,
         description: opts.description,
+        archetype: opts.archetype,
+        behavior: opts.behavior,
+        spawnRules: opts.spawnRules,
+        lootTable: opts.lootTable,
+        includeTestFunction: opts.includeTestFunction,
+        minEngineVersion: opts.minEngineVersion,
       })
     : null;
-  const desc = {
-    identifier: namespaceId,
-    materials: { default: 'entity_alphatest' },
-    textures: { default: `textures/entity/${id}` },
-    geometry: { default: geoId },
-    render_controllers: [rcName],
-  };
-  if (bpBundle) {
-    desc.spawn_egg = bpBundle.spawnEgg;
+
+  // Optional complete RP assets (sounds, particles, custom materials, lang, pack_icon, spawn-egg item texture)
+  const assetCfg = opts.includeAssets
+    ? (typeof opts.rpAssets === 'object' && opts.rpAssets ? opts.rpAssets : { sounds: true, materials: true, lang: true, icon: true, spawnEggTexture: true })
+    : null;
+  const particleAliases = {};
+  const soundAliases = {};
+  let eggTextureInfo = null;
+  if (assetCfg) {
+    if (assetCfg.sounds !== false) {
+      const snd = buildSoundAssets({
+        name: id,
+        entityIdentifier: namespaceId,
+        events: Array.isArray(assetCfg.soundEvents) ? assetCfg.soundEvents : undefined,
+        includePlaceholderWav: assetCfg.placeholderWav !== false,
+      });
+      Object.assign(artifacts, snd.files);
+      for (const ev of Object.keys(snd.soundEvents)) {
+        soundAliases[ev] = snd.soundEvents[ev].sound;
+      }
+    }
+    const pList = Array.isArray(assetCfg.particles) ? assetCfg.particles : [];
+    for (const pSpec of pList) {
+      const pObj = typeof pSpec === 'string' ? { effect: pSpec } : pSpec;
+      const pAsset = buildParticleAsset({ name: id, ...pObj });
+      Object.assign(artifacts, pAsset.files);
+      particleAliases[pObj.alias || pObj.effect || 'sparkle'] = pAsset.identifier;
+    }
+    if (assetCfg.materials) {
+      const mat = buildCustomMaterials({
+        name: id,
+        materials: Array.isArray(assetCfg.materials) ? assetCfg.materials : undefined,
+      });
+      Object.assign(artifacts, mat.files);
+    }
+    if (assetCfg.lang !== false) {
+      const lang = buildLangAssets({
+        name: id,
+        entityIdentifier: namespaceId,
+        displayName: opts.displayName || workProj.name || undefined,
+      });
+      Object.assign(artifacts, lang.files);
+    }
+    if (assetCfg.spawnEggTexture !== false && bpBundle) {
+      eggTextureInfo = buildSpawnEggItemAsset({
+        name: id,
+        packName: opts.packName || id,
+        baseColor: bpBundle.spawnEgg.base_color,
+        overlayColor: bpBundle.spawnEgg.overlay_color,
+      });
+      Object.assign(artifacts, eggTextureInfo.files);
+    }
+    if (assetCfg.icon !== false) {
+      artifacts['pack_icon.png'] = buildPackIconPNG(workProj, { texturePng: texPng, size: 64 });
+    }
   }
-  if (Object.keys(animMap).length > 0) {
-    desc.animations = animMap;
-  }
+
+  const ceOpts = opts.clientEntity || {};
+  const mergedMaterials = { default: 'entity_alphatest', ...(ceOpts.materials || {}) };
+  const mergedTextures = { default: `textures/entity/${id}`, ...(ceOpts.textures || {}) };
+  const mergedGeometry = { default: geoId, ...(ceOpts.geometry || {}) };
+  const mergedAnims = { ...animMap, ...(ceOpts.animations || {}) };
+  const mergedParticles = { ...particleAliases, ...(ceOpts.particle_effects || {}) };
+  const mergedSounds = { ...soundAliases, ...(ceOpts.sound_effects || {}) };
+  const spawnEgg = ceOpts.spawn_egg
+    ? ceOpts.spawn_egg
+    : (eggTextureInfo
+        ? { texture: eggTextureInfo.textureKey, texture_index: 0 }
+        : (bpBundle ? bpBundle.spawnEgg : undefined));
+
   if (workProj.is_attachable) {
-    artifacts[`attachables/${id}.attachable.json`] = JSON.stringify({
-      format_version: '1.10.0',
-      'minecraft:attachable': { description: desc },
-    }, null, 2) + '\n';
+    artifacts[`attachables/${id}.attachable.json`] = JSON.stringify(buildAttachableJSON({
+      name: id,
+      entityIdentifier: namespaceId,
+      materials: mergedMaterials,
+      textures: mergedTextures,
+      geometry: mergedGeometry,
+      renderControllers: ceOpts.render_controllers || [rcName],
+      scripts: ceOpts.scripts,
+      animations: Object.keys(mergedAnims).length > 0 ? mergedAnims : undefined,
+    }), null, 2) + '\n';
   } else {
-    artifacts[`entity/${id}.entity.json`] = JSON.stringify({
-      format_version: '1.10.0',
-      'minecraft:client_entity': { description: desc },
-    }, null, 2) + '\n';
+    artifacts[`entity/${id}.entity.json`] = JSON.stringify(buildClientEntityJSON({
+      name: id,
+      identifier: namespaceId,
+      materials: mergedMaterials,
+      textures: mergedTextures,
+      geometry: mergedGeometry,
+      render_controllers: ceOpts.render_controllers || [rcName],
+      animations: Object.keys(mergedAnims).length > 0 ? mergedAnims : undefined,
+      scripts: ceOpts.scripts,
+      particle_effects: Object.keys(mergedParticles).length > 0 ? mergedParticles : undefined,
+      sound_effects: Object.keys(mergedSounds).length > 0 ? mergedSounds : undefined,
+      enable_attachables: ceOpts.enable_attachables,
+      spawn_egg: spawnEgg,
+    }), null, 2) + '\n';
   }
   if (bpBundle) {
     for (const [rel, content] of Object.entries(bpBundle.files)) {
@@ -1355,7 +1449,11 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
     }
   }
 
-  if (opts.includeExports !== false) {
+  const runtimeOnly = Boolean(opts.runtimeOnly);
+  if (runtimeOnly) {
+    delete artifacts[`source/${id}.bbmodel`];
+  }
+  if (!runtimeOnly && opts.includeExports !== false) {
     artifacts[`exports/${id}.gltf`] = JSON.stringify(exportGLTF(workProj, { texturePng: texPng }), null, 2) + '\n';
     if (texPng) {
       artifacts[`exports/${id}.obj`] = exportOBJ(workProj, { mtlName: `${id}.mtl` });
@@ -1365,7 +1463,7 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
     }
     artifacts[`exports/${id}.stl`] = exportSTL(workProj);
   }
-  if (opts.includeTurnaround !== false) {
+  if (!runtimeOnly && opts.includeTurnaround !== false) {
     const viewList = Array.isArray(opts.views) && opts.views.length > 0 ? opts.views : ['iso', 'front', 'right', 'back'];
     const sheet = renderContactSheetPNG(workProj, {
       cellWidth: Number(opts.cellSize ?? 256),

@@ -13,7 +13,8 @@ A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** bui
 > **Honest environment notes:**
 > 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream format source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
 > 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline. GitHub Actions (`.github/workflows/rust-release.yml`) **compiles, passes `cargo test`, builds release binaries, and runs `npm run bench` across Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`)** (verified in CI run `50844204046` & `50847038676`), and publishes pre-built binaries to GitHub Releases on `v*` tags. (Note: `50844204046`'s macOS Node test step caught a `/var` → `/private/var` `realpathSync` mismatch in `tests/server-cli-mcp.test.js`, fixed in `db9b2c2`.) Run `npm run build:rust && npm run test:rust && npm run bench` locally to benchmark it against Node.js.
-> 3. The Node.js engine (`v1.7.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**22 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **44 modular subsystem tests** ran and passed end-to-end.
+> 3. The Node.js engine (`v1.8.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**24 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), and all **48 modular subsystem tests** ran and passed end-to-end.
+> 4. **Scope status (honest matrix):** **P0 (complete spawnable mob)** & **P1 (creature templates, 18 animation presets, state controller, Molang life simulation)** are implemented in `v1.8.0` — incl. customizable client entities & render controllers, rich Behavior Pack builder, real `spawn_rules`/`loot_tables`, RP assets (`sounds.json`, `sound_definitions.json`, WAV placeholders, `.particle.json` + sprites, custom `.material`, `texts/en_US.lang`, spawn-egg item texture, `pack_icon.png`, attachables), whole-pack validator, unified Mob Project loader/builder, and runtime-only `.mcaddon` ZIP packaging. **P2** (interactive WebGL/3D GUI editor, gizmos, UV/painter canvas, timeline & state-graph UI) and **P3** (custom items/recipes/trading tables, `@minecraft/server` scripts, multi-version in-game client tests) are **not** built yet.
 > 4. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Visual Showcase
@@ -114,7 +115,7 @@ Included showcases:
 No `npm install` required — just Node.js ≥ 20:
 
 ```bash
-# Run the modular test suite (44 tests across 8 files)
+# Run the modular test suite (48 tests across 9 files)
 npm test
 
 # Run the Node.js engine benchmark (and compare against Rust if compiled)

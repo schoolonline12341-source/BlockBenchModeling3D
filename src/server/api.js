@@ -32,6 +32,9 @@ import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
 import { validateProject } from '../core/validator.js';
+import { validateFullPack } from '../core/pack-validator.js';
+import { buildMcaddonBuffer } from '../core/zip.js';
+import { createCreatureTemplate } from '../core/creature-templates.js';
 import { resolveJailedPath } from './security.js';
 
 function loadOptionalTexture(body, workspaceRoot) {
@@ -86,7 +89,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.7.0',
+      version: '1.8.0',
       engine: 'node',
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
@@ -98,13 +101,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.7.0',
+      version: '1.8.0',
       engine: 'node',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
-      exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png'],
+      exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png', 'mcaddon'],
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
-      presets: ['empty', 'humanoid', 'block', 'crate', 'sword'],
+      presets: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'],
     });
     return;
   }
@@ -216,18 +219,30 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     return;
   }
 
-  // Export a complete Bedrock asset pack into a jailed workspace folder
+  // Export a complete Bedrock asset pack (and optional .mcaddon) into a jailed workspace folder
   if (method === 'POST' && pathname === '/api/export-pack') {
     const project = coerceProject(body?.model);
     const outDirRel = String(body?.out_dir || 'export_pack');
     resolveJailedPath(workspaceRoot, outDirRel);
     const tex = loadOptionalTexture(body, workspaceRoot);
+    const runtimeOnly = Boolean(body?.runtime_only);
     const artifacts = buildBedrockPackArtifacts(project, {
       name: body?.name || project.identifier,
+      displayName: body?.display_name,
       texturePng: tex?.png || null,
-      includeExports: body?.include_exports !== false,
-      includeTurnaround: body?.include_turnaround !== false,
-      includeBehaviorPack: Boolean(body?.include_behavior_pack),
+      runtimeOnly,
+      includeExports: !runtimeOnly && body?.include_exports !== false,
+      includeTurnaround: !runtimeOnly && body?.include_turnaround !== false,
+      includeBehaviorPack: Boolean(body?.include_behavior_pack || body?.mcaddon_path || body?.archetype || body?.behavior),
+      includeAssets: Boolean(body?.include_assets || body?.mcaddon_path || body?.rp_assets),
+      rpAssets: body?.rp_assets,
+      clientEntity: body?.client_entity,
+      renderController: body?.render_controller,
+      archetype: body?.archetype,
+      behavior: body?.behavior,
+      spawnRules: body?.spawn_rules,
+      lootTable: body?.loot_table,
+      includeTestFunction: Boolean(body?.include_test_function),
       entityIdentifier: body?.entity_identifier,
       health: body?.health,
       movementSpeed: body?.movement_speed,
@@ -244,7 +259,38 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       writeFileSync(full, data);
       written.push({ path: targetRel, bytes: Buffer.byteLength(data) });
     }
-    sendJSON(200, { out_dir: outDirRel, files: written });
+    let mcaddonInfo = null;
+    if (body?.mcaddon_path) {
+      const rpFiles = {};
+      const bpFiles = {};
+      for (const [k, v] of Object.entries(artifacts)) {
+        if (k.startsWith('behavior_pack/')) bpFiles[k.slice('behavior_pack/'.length)] = v;
+        else rpFiles[k] = v;
+      }
+      const mcBuf = buildMcaddonBuffer({ name: body?.name || project.identifier, rpFiles, bpFiles });
+      const mcFull = resolveJailedPath(workspaceRoot, String(body.mcaddon_path));
+      mkdirSync(dirname(mcFull), { recursive: true });
+      writeFileSync(mcFull, mcBuf);
+      mcaddonInfo = { path: String(body.mcaddon_path), bytes: mcBuf.length };
+    }
+    const validation = body?.validate_pack !== false ? validateFullPack(artifacts) : null;
+    sendJSON(200, { out_dir: outDirRel, mcaddon: mcaddonInfo, validation, files: written });
+    return;
+  }
+
+  // Whole-pack RP+BP validator on a jailed workspace directory
+  if (method === 'POST' && pathname === '/api/validate-pack') {
+    const dirRel = String(body?.path || '.');
+    const dirAbs = resolveJailedPath(workspaceRoot, dirRel);
+    sendJSON(200, validateFullPack(dirAbs, { targetVersion: body?.target_version || '1.21.0' }));
+    return;
+  }
+
+  // Generate a clean procedural creature rig
+  if (method === 'POST' && pathname === '/api/create-creature') {
+    const template = String(body?.template || 'quadruped');
+    const proj = createCreatureTemplate(template, body?.identifier || null);
+    sendJSON(200, { template, summary: getProjectSummary(proj), geometry: compileBedrockGeometry(proj) });
     return;
   }
 

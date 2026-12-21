@@ -10,9 +10,12 @@ export function getCapabilities() {
   return {
     name: 'bedrock-bb',
     scope: 'Minecraft Bedrock Edition models, textures, animations, animation controllers, and voxel shapes',
-    presets: ['empty', 'humanoid', 'block', 'crate', 'sword'],
-    entity_presets: ['empty', 'humanoid', 'crate', 'sword'],
-    preset_formats: { empty: 'bedrock', humanoid: 'bedrock', crate: 'bedrock', sword: 'bedrock', block: 'bedrock_block' },
+    presets: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'],
+    entity_presets: ['empty', 'humanoid', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'],
+    creature_templates: ['quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'],
+    movement_presets: ['walk', 'fly', 'swim', 'climb', 'jump', 'amphibious', 'hover'],
+    behavior_archetypes: ['passive', 'neutral', 'hostile', 'mount', 'boss', 'flying_mob', 'aquatic_mob'],
+    preset_formats: { empty: 'bedrock', humanoid: 'bedrock', crate: 'bedrock', sword: 'bedrock', block: 'bedrock_block', quadruped: 'bedrock', dragon: 'bedrock', bird: 'bedrock', fish: 'bedrock', serpent: 'bedrock', spider: 'bedrock', small_biped: 'bedrock' },
     formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel'],
     export_formats: ['bedrock', 'bedrock_old', 'bbmodel', 'voxel_shape', 'obj', 'stl', 'gltf'],
     op_notes: {
@@ -26,8 +29,14 @@ export function getCapabilities() {
     display_slots: DISPLAY_SLOTS,
     camera_presets: Object.keys(CAMERA_PRESETS),
     render_modes: ['shaded', 'textured', 'wireframe', 'normals', 'uv_heatmap'],
-    molang_presets: ['head_look', 'walk_legs', 'idle_breathe', 'wing_flap', 'tail_wag'],
+    molang_presets: [
+      'head_look', 'walk_legs', 'idle_breathe', 'wing_flap', 'tail_wag',
+      'quadruped_walk', 'quadruped_run', 'fly_cycle', 'swim_cycle',
+      'attack_melee', 'hurt_flash', 'death_fall', 'eat', 'sleep', 'sit',
+      'baby_scale', 'ridden_idle', 'ear_twitch',
+    ],
     rig_slot_presets: ['humanoid_rig', 'held_item_slots', 'armor_slots'],
+    pack_features: ['client_entity_builder', 'render_controller_builder', 'behavior_pack_builder', 'spawn_rules_builder', 'loot_table_builder', 'rp_assets', 'whole_pack_validator', 'mcaddon_packager', 'unified_mob_project', 'life_simulation_env'],
     geometry_ops: {
       add_bone: ['name', 'parent?', 'origin?', 'rotation?', 'binding?', 'material?', 'mirror_uv?', 'reset?', 'inflate?'],
       update_bone: ['target', 'new_name?', 'parent?', 'origin?', 'rotation?', 'binding?', 'material?', 'mirror_uv?', 'reset?', 'inflate?'],
@@ -78,9 +87,10 @@ export function getCapabilities() {
       add_effect_keyframe: ['animation', 'effect_type (sound|particle|timeline)', 'time', 'effect', 'locator?', 'script?'],
       add_animation_controller: ['name', 'initial_state?'],
       add_controller_state: ['controller', 'state', 'animations?', 'transitions?', 'on_entry?', 'on_exit?', 'blend_transition?'],
+      add_state_controller: ['name?', 'moveSlot?'],
       bake_animation: ['animation', 'name?', 'fps?', 'length?', 'loop?', 'override?', 'keep_effects?', 'replace?', 'ik?'],
       apply_easing: ['animation', 'easing', 'bone?', 'channel?', 'start_time?', 'end_time?', 'fps?', 'include_steps?'],
-      apply_animation_preset: ['preset (head_look|walk_legs|idle_breathe|wing_flap|tail_wag)', 'animation?', 'bone?', 'amplitude?', 'speed?', 'max_pitch?', 'max_yaw?', 'include_arms?'],
+      apply_animation_preset: ['preset (18 standard presets — see molang_presets)', 'animation?', 'bone?', 'amplitude?', 'speed?', 'max_pitch?', 'max_yaw?', 'include_arms?'],
     },
     paint_ops: {
       fill_canvas: ['color'],

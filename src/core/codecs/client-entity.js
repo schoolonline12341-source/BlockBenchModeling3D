@@ -180,3 +180,90 @@ export function validateClientEntityLinks(entityDesc, known = {}) {
 
   return { issues };
 }
+
+/**
+ * Build a full, customizable Bedrock client entity (`.entity.json`, `format_version: "1.10.0"`).
+ * Supports multiple geometries/textures/materials (baby, variant, tamed, angry, emissive),
+ * `scripts.initialize`/`pre_animation`/`animate`/`scale`/`variables`, sound/particle aliases,
+ * and paired or custom spawn-egg definitions.
+ */
+export function buildClientEntityJSON(opts = {}) {
+  const id = String(opts.name || opts.identifier || 'mob').replace(/^.*:/, '');
+  const namespaceId = opts.identifier || `custom:${id}`;
+  const desc = {
+    identifier: namespaceId,
+    materials: opts.materials && Object.keys(opts.materials).length > 0
+      ? structuredClone(opts.materials)
+      : { default: 'entity_alphatest' },
+    textures: opts.textures && Object.keys(opts.textures).length > 0
+      ? structuredClone(opts.textures)
+      : { default: `textures/entity/${id}` },
+    geometry: opts.geometry && Object.keys(opts.geometry).length > 0
+      ? structuredClone(opts.geometry)
+      : { default: `geometry.${id}` },
+    render_controllers: Array.isArray(opts.render_controllers) && opts.render_controllers.length > 0
+      ? structuredClone(opts.render_controllers)
+      : [`controller.render.${id}`],
+  };
+
+  if (opts.animations && Object.keys(opts.animations).length > 0) {
+    desc.animations = structuredClone(opts.animations);
+  }
+  if (opts.scripts && Object.keys(opts.scripts).length > 0) {
+    desc.scripts = structuredClone(opts.scripts);
+  }
+  if (opts.particle_effects && Object.keys(opts.particle_effects).length > 0) {
+    desc.particle_effects = structuredClone(opts.particle_effects);
+  }
+  if (opts.sound_effects && Object.keys(opts.sound_effects).length > 0) {
+    desc.sound_effects = structuredClone(opts.sound_effects);
+  }
+  if (opts.enable_attachables !== undefined) {
+    desc.enable_attachables = Boolean(opts.enable_attachables);
+  }
+  if (opts.spawn_egg) {
+    desc.spawn_egg = structuredClone(opts.spawn_egg);
+  }
+
+  return {
+    format_version: opts.format_version || '1.10.0',
+    'minecraft:client_entity': { description: desc },
+  };
+}
+
+/**
+ * Build a full Bedrock render controller file (`format_version: "1.8.0"` or `"1.10.0"`).
+ * Supports `arrays` (geometries/textures/materials by `query.variant`/`query.is_baby`/etc.),
+ * `part_visibility` Molang rules (saddle, armor, hat, held item), `overlay_color`, and `ignore_lighting`.
+ */
+export function buildRenderControllerJSON(opts = {}) {
+  const id = String(opts.name || 'mob').replace(/^controller\.render\./, '');
+  const rcName = opts.controllerName || `controller.render.${id}`;
+  const body = {};
+
+  if (opts.arrays && Object.keys(opts.arrays).length > 0) {
+    body.arrays = structuredClone(opts.arrays);
+  }
+  body.geometry = opts.geometry || 'Geometry.default';
+  body.materials = Array.isArray(opts.materials) && opts.materials.length > 0
+    ? structuredClone(opts.materials)
+    : [{ '*': 'Material.default' }];
+  body.textures = Array.isArray(opts.textures) && opts.textures.length > 0
+    ? structuredClone(opts.textures)
+    : ['Texture.default'];
+
+  if (Array.isArray(opts.part_visibility) && opts.part_visibility.length > 0) {
+    body.part_visibility = structuredClone(opts.part_visibility);
+  }
+  if (opts.overlay_color) body.overlay_color = structuredClone(opts.overlay_color);
+  if (opts.on_fire_color) body.on_fire_color = structuredClone(opts.on_fire_color);
+  if (opts.ignore_lighting !== undefined) body.ignore_lighting = Boolean(opts.ignore_lighting);
+  if (opts.rebuild_animation_matrices !== undefined) body.rebuild_animation_matrices = Boolean(opts.rebuild_animation_matrices);
+
+  return {
+    format_version: opts.format_version || '1.8.0',
+    render_controllers: {
+      [rcName]: body,
+    },
+  };
+}

@@ -667,8 +667,8 @@ test('v1.7: mirror_bones symmetry (mirrored vs shared UV), Molang presets, and r
   assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'armor_slots' }).created_locators.includes('armor_offset'));
   applyProjectOp(rig, { type: 'add_bone', name: 'leftWing', parent: 'body', origin: [-4, 20, 0] });
   applyProjectOp(rig, { type: 'add_bone', name: 'tail1', parent: 'body', origin: [0, 14, 4] });
-  assert.equal(ANIMATION_PRESETS.length, 5);
-  for (const preset of ANIMATION_PRESETS) {
+  assert.equal(ANIMATION_PRESETS.length, 18);
+  for (const preset of ['head_look', 'walk_legs', 'idle_breathe', 'wing_flap', 'tail_wag']) {
     const ar = applyProjectOp(rig, { type: 'apply_animation_preset', preset });
     assert.ok(ar.bones.length >= 1, `preset ${preset} should configure >=1 bone`);
   }
