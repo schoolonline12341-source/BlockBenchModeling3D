@@ -20,6 +20,7 @@ import { evalMolang, validateMolang } from '../core/molang.js';
 import {
   applyAnimationOp,
   applyProjectOp,
+  attachEmbeddedTexturePNG,
   buildBedrockPackArtifacts,
   createPresetProject,
   diffProjects,
