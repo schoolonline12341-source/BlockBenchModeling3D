@@ -252,6 +252,34 @@ test('v1.8 P0: unified Mob Project, whole-pack validator, negative checks, and C
 
     const valOut = JSON.parse(execFileSync(process.execPath, [CLI, 'validate-pack', join(tmp, 'bird_pack')], { encoding: 'utf8' }));
     assert.equal(valOut.valid, true);
+
+    // Regression: top-level `movement` in mob-build / export-pack --mob-config must be honored
+    const dragonCfg = join(tmp, 'dragon_top_mv.json');
+    const dragonOut = join(tmp, 'dragon_pack');
+    writeFileSync(dragonCfg, JSON.stringify({ name: 'sky_drake', template: 'dragon', movement: 'fly' }));
+    execFileSync(process.execPath, [CLI, 'mob-build', dragonCfg, '--out-dir', dragonOut, '--runtime-only'], { encoding: 'utf8' });
+    const dragonEnt = JSON.parse(readFileSync(join(dragonOut, 'behavior_pack/entities/sky_drake.json'), 'utf8'))['minecraft:entity'].components;
+    assert.ok(dragonEnt['minecraft:movement.fly'], 'top-level movement: "fly" must emit minecraft:movement.fly');
+    assert.ok(dragonEnt['minecraft:navigation.fly'], 'top-level movement: "fly" must emit minecraft:navigation.fly');
+    assert.equal(dragonEnt['minecraft:movement.basic'], undefined);
+    assert.equal(dragonEnt['minecraft:navigation.walk'], undefined);
+
+    // Precedence: behavior.movement wins over top-level movement
+    const precMob = createMobProject({ name: 'swim_drake', template: 'dragon', movement: 'fly', behavior: { movement: 'swim' } });
+    const precEnt = JSON.parse(buildMobPack(precMob, { runtimeOnly: true }).artifacts['behavior_pack/entities/swim_drake.json'])['minecraft:entity'].components;
+    assert.ok(precEnt['minecraft:navigation.swim']);
+    assert.equal(precEnt['minecraft:navigation.fly'], undefined);
+
+    // Invalid movement throws loudly instead of silently falling back to walk
+    assert.throws(() => buildMobPack(createMobProject({ name: 'bad_mv', template: 'dragon', movement: 'teleport' })), /Unknown movement preset/);
+
+    // export-pack --mob-config also honors top-level movement
+    const epOut = join(tmp, 'ep_dragon');
+    execFileSync(process.execPath, [CLI, 'create-creature', 'dragon', '-o', join(tmp, 'drk.geo.json')], { encoding: 'utf8' });
+    execFileSync(process.execPath, [CLI, 'export-pack', join(tmp, 'drk.geo.json'), '--mob-config', dragonCfg, '--out-dir', epOut, '--runtime-only'], { encoding: 'utf8' });
+    const epEnt = JSON.parse(readFileSync(join(epOut, 'behavior_pack/entities/sky_drake.json'), 'utf8'))['minecraft:entity'].components;
+    assert.ok(epEnt['minecraft:movement.fly']);
+    assert.ok(epEnt['minecraft:navigation.fly']);
   } finally {
     rmSync(tmp, { recursive: true, force: true });
   }

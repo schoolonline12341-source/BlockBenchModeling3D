@@ -78,6 +78,9 @@ export function computeCollisionBox(project, opts = {}) {
 
 function applyMovementPreset(components, mode) {
   const m = String(mode || 'walk').toLowerCase();
+  if (!MOVEMENT_PRESETS.includes(m)) {
+    throw new Error(`Unknown movement preset '${mode}'. Valid: ${MOVEMENT_PRESETS.join(', ')}`);
+  }
   if (m === 'fly') {
     components['minecraft:movement.fly'] = {};
     components['minecraft:navigation.fly'] = { can_path_over_water: true, can_pass_doors: false };
@@ -265,7 +268,11 @@ export function buildBehaviorPackArtifacts(project, opts = {}) {
   const namespaceId = opts.entityIdentifier || `custom:${id}`;
   const collision = computeCollisionBox(project, opts);
   const vb = calculateVisibleBox(project, true);
-  const bCfg = applyArchetypeDefaults(opts.archetype || opts.behavior?.archetype, opts.behavior || {});
+  const rawBehavior = { ...(opts.behavior || {}) };
+  if (rawBehavior.movement === undefined && opts.movement !== undefined && opts.movement !== null) {
+    rawBehavior.movement = opts.movement;
+  }
+  const bCfg = applyArchetypeDefaults(opts.archetype || rawBehavior.archetype, rawBehavior);
   const health = Math.max(1, Math.round(Number(opts.health ?? bCfg.health ?? (opts.archetype === 'boss' ? 300 : 20))));
   const speed = Number.isFinite(Number(opts.movementSpeed ?? bCfg.movementSpeed)) ? Number(opts.movementSpeed ?? bCfg.movementSpeed) : 0.25;
   const eggDefaults = deterministicEggColors(id);

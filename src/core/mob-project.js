@@ -57,6 +57,11 @@ export function createMobProject(config = {}) {
     buildMobStateController(project, { moveSlot });
   }
 
+  const behavior = { ...(config.behavior || {}) };
+  if (behavior.movement === undefined && config.movement !== undefined && config.movement !== null) {
+    behavior.movement = config.movement;
+  }
+
   return {
     name: id,
     displayName: config.displayName || id.replace(/[_-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
@@ -66,7 +71,8 @@ export function createMobProject(config = {}) {
     clientEntity: config.clientEntity || null,
     renderController: config.renderController || null,
     archetype: config.archetype || null,
-    behavior: config.behavior || {},
+    movement: behavior.movement ?? null,
+    behavior,
     spawnRules: config.spawnRules || null,
     lootTable: config.lootTable || null,
     rpAssets: config.rpAssets || { sounds: true, particles: [], materials: true, lang: true, icon: true, spawnEggTexture: true },
@@ -95,6 +101,7 @@ export function buildMobPack(mobProject, opts = {}) {
     clientEntity: mobProject.clientEntity,
     renderController: mobProject.renderController,
     archetype: mobProject.archetype,
+    movement: mobProject.movement ?? undefined,
     behavior: mobProject.behavior,
     spawnRules: mobProject.spawnRules,
     lootTable: mobProject.lootTable,

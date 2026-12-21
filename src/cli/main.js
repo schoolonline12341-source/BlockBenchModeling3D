@@ -481,6 +481,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const project = parseAnyBedrockJSON(readJsonFile(file));
     const texPng = flags.texture ? readFileSync(resolve(flags.texture)) : null;
     const mobCfg = flags['mob-config'] ? readJsonFile(flags['mob-config']) : {};
+    const effectiveMovement = flags.movement ?? mobCfg.behavior?.movement ?? mobCfg.movement;
     const runtimeOnly = Boolean(flags['runtime-only']);
     const artifacts = buildBedrockPackArtifacts(project, {
       name: flags.name || mobCfg.name || project.identifier,
@@ -491,13 +492,14 @@ export async function runCLI(argv = process.argv.slice(2)) {
       includeTurnaround: !runtimeOnly && !flags['no-turnaround'],
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
-      includeBehaviorPack: Boolean(flags['with-bp'] || flags.mcaddon || flags.archetype || mobCfg.behavior),
+      includeBehaviorPack: Boolean(flags['with-bp'] || flags.mcaddon || flags.archetype || flags.movement || mobCfg.behavior || mobCfg.movement),
       includeAssets: Boolean(flags['with-assets'] || flags.mcaddon || mobCfg.rpAssets),
       rpAssets: mobCfg.rpAssets,
       clientEntity: mobCfg.clientEntity,
       renderController: mobCfg.renderController,
       archetype: flags.archetype || mobCfg.archetype,
-      behavior: { ...(mobCfg.behavior || {}), ...(flags.movement ? { movement: flags.movement } : {}) },
+      movement: effectiveMovement,
+      behavior: { ...(mobCfg.behavior || {}), ...(effectiveMovement !== undefined ? { movement: effectiveMovement } : {}) },
       spawnRules: mobCfg.spawnRules,
       lootTable: mobCfg.lootTable,
       includeTestFunction: Boolean(flags['with-test-fn'] || mobCfg.includeTestFunction),

@@ -1339,6 +1339,7 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
         populationControl: opts.populationControl,
         description: opts.description,
         archetype: opts.archetype,
+        movement: opts.movement,
         behavior: opts.behavior,
         spawnRules: opts.spawnRules,
         lootTable: opts.lootTable,
