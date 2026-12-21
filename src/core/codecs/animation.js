@@ -340,11 +340,16 @@ export function compileBedrockAnimations(animations, opts = {}) {
   };
 }
 
-function evalVec(vec, env, baseVec = [0, 0, 0]) {
+function evalVec(vec, env, baseVec = [0, 0, 0], channel = 'scale') {
+  const thisVec = channel === 'position'
+    ? [-baseVec[0], baseVec[1], baseVec[2]]
+    : channel === 'rotation'
+      ? [-baseVec[0], -baseVec[1], baseVec[2]]
+      : baseVec;
   return [
-    Number(evalMolang(vec[0], { ...env, this: baseVec[0], thisValue: baseVec[0] })) || 0,
-    Number(evalMolang(vec[1], { ...env, this: baseVec[1], thisValue: baseVec[1] })) || 0,
-    Number(evalMolang(vec[2], { ...env, this: baseVec[2], thisValue: baseVec[2] })) || 0,
+    Number(evalMolang(vec[0], { ...env, this: thisVec[0], thisValue: thisVec[0] })) || 0,
+    Number(evalMolang(vec[1], { ...env, this: thisVec[1], thisValue: thisVec[1] })) || 0,
+    Number(evalMolang(vec[2], { ...env, this: thisVec[2], thisValue: thisVec[2] })) || 0,
   ];
 }
 
@@ -388,19 +393,19 @@ export function sampleAnimationPose(animation, time = 0, env = {}) {
       const baseVec = lastVals[ch] || (ch === 'scale' ? [1, 1, 1] : [0, 0, 0]);
       try {
         if (kfs.length === 1) {
-          out[ch] = evalVec(kfs[0].post, molangEnv, baseVec);
+          out[ch] = evalVec(kfs[0].post, molangEnv, baseVec, ch);
           lastVals[ch] = out[ch];
           continue;
         }
         // Find bracketing keyframes
         let i1 = kfs.findIndex((kf) => kf.time > t);
         if (i1 === -1) {
-          out[ch] = evalVec(kfs[kfs.length - 1].post, molangEnv, baseVec);
+          out[ch] = evalVec(kfs[kfs.length - 1].post, molangEnv, baseVec, ch);
           lastVals[ch] = out[ch];
           continue;
         }
         if (i1 === 0) {
-          out[ch] = evalVec(kfs[0].pre, molangEnv, baseVec);
+          out[ch] = evalVec(kfs[0].pre, molangEnv, baseVec, ch);
           lastVals[ch] = out[ch];
           continue;
         }
@@ -410,22 +415,22 @@ export function sampleAnimationPose(animation, time = 0, env = {}) {
         const u = span > 1e-8 ? clamp((t - k1.time) / span, 0, 1) : 0;
 
         if (k1.interpolation === 'step') {
-          out[ch] = evalVec(k1.post, molangEnv, baseVec);
+          out[ch] = evalVec(k1.post, molangEnv, baseVec, ch);
         } else if (k1.interpolation === 'catmullrom' || k2.interpolation === 'catmullrom') {
           const k0 = kfs[Math.max(0, i1 - 2)];
           const k3 = kfs[Math.min(kfs.length - 1, i1 + 1)];
-          const p0 = evalVec(k0.post, molangEnv, baseVec);
-          const p1 = evalVec(k1.post, molangEnv, baseVec);
-          const p2 = evalVec(k2.pre, molangEnv, baseVec);
-          const p3 = evalVec(k3.pre, molangEnv, baseVec);
+          const p0 = evalVec(k0.post, molangEnv, baseVec, ch);
+          const p1 = evalVec(k1.post, molangEnv, baseVec, ch);
+          const p2 = evalVec(k2.pre, molangEnv, baseVec, ch);
+          const p3 = evalVec(k3.pre, molangEnv, baseVec, ch);
           out[ch] = [
             catmullRom(p0[0], p1[0], p2[0], p3[0], u),
             catmullRom(p0[1], p1[1], p2[1], p3[1], u),
             catmullRom(p0[2], p1[2], p2[2], p3[2], u),
           ];
         } else if (k1.interpolation === 'bezier' || k2.interpolation === 'bezier') {
-          const a = evalVec(k1.post, molangEnv, baseVec);
-          const bVec = evalVec(k2.pre, molangEnv, baseVec);
+          const a = evalVec(k1.post, molangEnv, baseVec, ch);
+          const bVec = evalVec(k2.pre, molangEnv, baseVec, ch);
           const w = bezierEasedT(u);
           out[ch] = [
             a[0] + (bVec[0] - a[0]) * w,
@@ -433,8 +438,8 @@ export function sampleAnimationPose(animation, time = 0, env = {}) {
             a[2] + (bVec[2] - a[2]) * w,
           ];
         } else {
-          const a = evalVec(k1.post, molangEnv, baseVec);
-          const bVec = evalVec(k2.pre, molangEnv, baseVec);
+          const a = evalVec(k1.post, molangEnv, baseVec, ch);
+          const bVec = evalVec(k2.pre, molangEnv, baseVec, ch);
           out[ch] = [
             a[0] + (bVec[0] - a[0]) * u,
             a[1] + (bVec[1] - a[1]) * u,

@@ -15,6 +15,7 @@
     "serve:public": "node ./bin/bedrock-bb.js serve --host 0.0.0.0 --port 8080 --generate-token",
     "mcp": "node ./bin/bedrock-bb.js mcp",
     "test": "node --test tests/*.test.js",
+    "bench": "node ./scripts/bench.mjs",
     "build:rust": "cargo build --release --manifest-path rust/bedrock-core/Cargo.toml",
     "test:rust": "cargo test --manifest-path rust/bedrock-core/Cargo.toml"
   }

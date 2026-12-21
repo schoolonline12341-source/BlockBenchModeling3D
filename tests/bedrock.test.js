@@ -2053,4 +2053,21 @@ test('v1.6 §7.3 & §7.8B: client-entity codec/links, indexResourcePack JSONC + 
   }
 });
 
+test('v1.6: Bedrock-signed `this` in stacked animations preserves X/Y sign parity with invertMolang', () => {
+  assert.equal(invertMolang('this'), '-this');
+  assert.equal(invertMolang('-this'), 'this');
+  const anims = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.base': { loop: true, animation_length: 1, bones: { arm: { rotation: [10, 20, 30], position: [4, 0, 0] } } },
+      'animation.delta': { loop: true, animation_length: 1, override_previous_animation: true, bones: { arm: { rotation: ['this + 5', 'this', 'this'], position: ['this + 2', 0, 0] } } },
+    },
+  });
+  const stacked = sampleAnimationStack([{ animation: anims[0], weight: 1 }, { animation: anims[1], weight: 1 }], 0);
+  // Bedrock rotation [10, 20, 30] -> internal [-10, -20, 30]; delta Bedrock [15, 20, 30] -> internal [-15, -20, 30]
+  assert.deepEqual(stacked.pose.arm.rotation, [-15, -20, 30]);
+  // Bedrock position [4, 0, 0] -> internal [-4, 0, 0]; delta Bedrock [6, 0, 0] -> internal [-6, 0, 0]
+  assert.deepEqual(stacked.pose.arm.position, [-6, 0, 0]);
+});
+
 
