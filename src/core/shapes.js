@@ -5,7 +5,26 @@
  */
 
 import { RAD2DEG, roundNum, v3Len, v3Sub } from './math.js';
-import { createCube } from './model.js';
+import { FACE_NAMES, createCube } from './model.js';
+import { computeBoxUVRects } from './uv.js';
+
+function assignPerFaceCrossUVs(cube) {
+  if (cube.box_uv) return cube;
+  const rects = computeBoxUVRects(cube, false);
+  const faces = {};
+  for (const fn of FACE_NAMES) {
+    const r = rects[fn];
+    faces[fn] = {
+      uv: [r[0], r[1]],
+      uv_size: [r[2] - r[0], r[3] - r[1]],
+      rotation: 0,
+      material_instance: null,
+      enabled: true,
+    };
+  }
+  cube.faces = faces;
+  return cube;
+}
 
 /**
  * Approximate a cylinder / wheel / barrel / cannon using rotated cubes arranged radially.
@@ -20,7 +39,7 @@ export function buildCylinderApprox(project, opts = {}) {
   const axis = opts.axis || 'y'; // 'y' | 'x' | 'z'
   const hollow = Boolean(opts.hollow);
   const thickness = Math.max(0.5, Number(opts.thickness ?? 1.5));
-  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : project.box_uv;
+  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : false;
 
   const added = [];
   const stepDeg = 360 / segments;
@@ -45,7 +64,7 @@ export function buildCylinderApprox(project, opts = {}) {
       to = [center[0] + chord / 2, center[1] + height, center[2] + radius];
       rot = [0, roundNum(angle, 3), 0];
     }
-    const c = createCube({
+    const c = assignPerFaceCrossUVs(createCube({
       name: `${name}_seg_${i}`,
       bone,
       from: from.map((v) => roundNum(v, 4)),
@@ -53,7 +72,7 @@ export function buildCylinderApprox(project, opts = {}) {
       origin: center.slice(),
       rotation: rot,
       box_uv: boxUv,
-    });
+    }));
     project.cubes.push(c);
     added.push(c);
   }
@@ -70,7 +89,7 @@ export function buildTubeSegment(project, opts = {}) {
   const end = Array.isArray(opts.end ?? opts.to) ? (opts.end ?? opts.to).map(Number) : [0, 6, 0];
   const width = Math.max(0.25, Number(opts.width ?? 2));
   const depth = Math.max(0.25, Number(opts.depth ?? width));
-  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : project.box_uv;
+  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : false;
 
   const delta = v3Sub(end, start);
   const length = Math.max(0.1, v3Len(delta));
@@ -79,7 +98,7 @@ export function buildTubeSegment(project, opts = {}) {
   const yaw = Math.atan2(delta[0], delta[2]) * RAD2DEG;
   const pitch = Math.atan2(horiz, delta[1]) * RAD2DEG;
 
-  const cube = createCube({
+  const cube = assignPerFaceCrossUVs(createCube({
     name,
     bone,
     from: [roundNum(start[0] - width / 2, 4), roundNum(start[1], 4), roundNum(start[2] - depth / 2, 4)],
@@ -87,7 +106,7 @@ export function buildTubeSegment(project, opts = {}) {
     origin: start.map((v) => roundNum(v, 4)),
     rotation: [roundNum(pitch, 3), roundNum(yaw, 3), 0],
     box_uv: boxUv,
-  });
+  }));
   project.cubes.push(cube);
   return [cube];
 }
@@ -105,7 +124,7 @@ export function buildArch(project, opts = {}) {
   const segments = Math.max(2, Math.min(24, Math.floor(Number(opts.segments ?? 7))));
   const startDeg = Number(opts.start_angle ?? opts.start_deg ?? -90);
   const endDeg = Number(opts.end_angle ?? opts.end_deg ?? 90);
-  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : project.box_uv;
+  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : false;
 
   const span = Math.abs(endDeg - startDeg);
   const segLen = (radius * (span * Math.PI / 180)) / segments + 0.25;
@@ -117,7 +136,7 @@ export function buildArch(project, opts = {}) {
     const rad = deg * Math.PI / 180;
     const px = center[0] + Math.sin(rad) * radius;
     const py = center[1] + Math.cos(rad) * radius;
-    const c = createCube({
+    const c = assignPerFaceCrossUVs(createCube({
       name: `${name}_${i}`,
       bone,
       from: [roundNum(px - segLen / 2, 4), roundNum(py - thickness / 2, 4), roundNum(center[2] - depth / 2, 4)],
@@ -125,7 +144,7 @@ export function buildArch(project, opts = {}) {
       origin: [roundNum(px, 4), roundNum(py, 4), roundNum(center[2], 4)],
       rotation: [0, 0, roundNum(-deg, 3)],
       box_uv: boxUv,
-    });
+    }));
     project.cubes.push(c);
     added.push(c);
   }
@@ -143,7 +162,7 @@ export function buildLayeredDomeOrPyramid(project, opts = {}) {
   const radius = Math.max(1, Number(opts.radius ?? opts.base_radius ?? 6));
   const height = Math.max(1, Number(opts.height ?? 6));
   const layers = Math.max(2, Math.min(16, Math.floor(Number(opts.layers ?? 5))));
-  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : project.box_uv;
+  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : false;
   const layerH = height / layers;
   const added = [];
 
@@ -154,13 +173,13 @@ export function buildLayeredDomeOrPyramid(project, opts = {}) {
       : Math.max(0.5, radius * (1 - t * 0.85));
     const y0 = base[1] + i * layerH;
     const y1 = y0 + layerH;
-    const c = createCube({
+    const c = assignPerFaceCrossUVs(createCube({
       name: `${name}_layer_${i}`,
       bone,
       from: [roundNum(base[0] - r, 4), roundNum(y0, 4), roundNum(base[2] - r, 4)],
       to: [roundNum(base[0] + r, 4), roundNum(y1, 4), roundNum(base[2] + r, 4)],
       box_uv: boxUv,
-    });
+    }));
     project.cubes.push(c);
     added.push(c);
   }
@@ -181,7 +200,9 @@ export function buildExtrudedGrid(project, opts = {}) {
   const thickness = Math.max(0.25, Number(opts.thickness ?? 1));
   const plane = opts.plane || 'xy'; // 'xy' | 'zy' | 'xz'
   const emptyChar = opts.empty || opts.ignore_char || '.';
-  const boxUv = opts.box_uv !== undefined ? Boolean(opts.box_uv) : project.box_uv;
+  const boxUv = opts.box_uv !== undefined
+    ? Boolean(opts.box_uv)
+    : (Number.isInteger(cell) && Number.isInteger(thickness));
 
   const added = [];
   let idx = 0;
@@ -211,13 +232,13 @@ export function buildExtrudedGrid(project, opts = {}) {
         from = [origin[0] + c * cell, origin[1] + yFromTop * cell, origin[2] - thickness / 2];
         to = [origin[0] + (c + runLen) * cell, origin[1] + (yFromTop + 1) * cell, origin[2] + thickness / 2];
       }
-      const cube = createCube({
+      const cube = assignPerFaceCrossUVs(createCube({
         name: `${name}_${ch}_${idx++}`,
         bone,
         from: from.map((v) => roundNum(v, 4)),
         to: to.map((v) => roundNum(v, 4)),
         box_uv: boxUv,
-      });
+      }));
       project.cubes.push(cube);
       added.push(cube);
       c = end;

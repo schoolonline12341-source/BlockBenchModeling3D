@@ -4,7 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto';
-import { v3Clone, v3Sub, box3Empty, box3ExpandPoint, cubeCorners, computeBoneWorldMatrices, computeCubeWorldMatrix, m4TransformPoint } from './math.js';
+import { v3Clone, v3Sub, box3Empty, box3ExpandPoint, cubeCorners, computeBoneWorldMatrices, computeCubeRenderMatrix, m4TransformPoint } from './math.js';
 
 export const FACE_NAMES = ['north', 'east', 'south', 'west', 'up', 'down'];
 
@@ -214,7 +214,7 @@ export function calculateVisibleBox(project, mergeExisting = true) {
     if (cube.export === false) continue;
     hasCube = true;
     const boneMat = cube.bone ? boneMats.get(cube.bone.toLowerCase()) : null;
-    const worldMat = computeCubeWorldMatrix(cube, boneMat);
+    const worldMat = computeCubeRenderMatrix(project, cube, boneMat);
     for (const corner of cubeCorners(cube.from, cube.to, cube.inflate || 0)) {
       box3ExpandPoint(box, m4TransformPoint(worldMat, corner));
     }

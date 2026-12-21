@@ -7,7 +7,7 @@
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const MAX_TOKENS = 2048;
-const MAX_DEPTH = 96;
+const MAX_DEPTH = 128;
 const MAX_STEPS = 4096;
 
 function tokenize(source) {
@@ -45,7 +45,15 @@ function tokenize(source) {
         if (j < s.length && (s[j] === '+' || s[j] === '-')) j++;
         while (j < s.length && s[j] >= '0' && s[j] <= '9') j++;
       }
-      const num = Number(s.slice(i, j));
+      const numStr = s.slice(i, j);
+      // Tolerate Java/C-style float suffixes found in vanilla animations (e.g. `bat`, `ravager`, `strider`: `180.0f`)
+      if (j < s.length && (s[j] === 'f' || s[j] === 'F')) {
+        const nextCh = s[j + 1];
+        if (!nextCh || !((nextCh >= 'a' && nextCh <= 'z') || (nextCh >= 'A' && nextCh <= 'Z') || (nextCh >= '0' && nextCh <= '9') || nextCh === '_')) {
+          j++;
+        }
+      }
+      const num = Number(numStr);
       if (!Number.isFinite(num)) throw new Error(`Invalid number literal at offset ${i}`);
       tokens.push({ type: 'number', value: num, pos: i });
       i = j;
@@ -267,6 +275,11 @@ export function parseMolang(source) {
         }
         return { type: 'call', name, args };
       }
+      // Support Bedrock struct arrow operator (e.g. `c.owning_entity->v.foo` or `c.owning_entity->q.is_tamed`)
+      if (matchOp('->')) {
+        const rhs = parsePrimary(depth + 1);
+        return { type: 'arrow', object: name, member: rhs };
+      }
       return { type: 'symbol', name };
     }
     throw new Error(`Unexpected token '${t.value || t.type}' at offset ${t.pos}`);
@@ -284,6 +297,28 @@ function deterministicHash(seed) {
   x ^= x >>> 16;
   return (x >>> 0) / 4294967296;
 }
+
+const unitT = (t) => Math.max(0, Math.min(1, Number(t) || 0));
+const easeLerp = (fn) => ([a = 0, b = 1, t = 0]) => {
+  const u = unitT(t);
+  const va = Number(a) || 0;
+  const vb = Number(b) || 0;
+  return va + (vb - va) * fn(u);
+};
+const easeInOutBackFn = (u) => {
+  const c1 = 1.70158;
+  const c2 = c1 * 1.525;
+  return u < 0.5
+    ? (Math.pow(2 * u, 2) * ((c2 + 1) * 2 * u - c2)) / 2
+    : (Math.pow(2 * u - 2, 2) * ((c2 + 1) * (u * 2 - 2) + c2) + 2) / 2;
+};
+const easeInOutElasticFn = (u) => {
+  if (u === 0 || u === 1) return u;
+  const c5 = (2 * Math.PI) / 4.5;
+  return u < 0.5
+    ? -(Math.pow(2, 20 * u - 10) * Math.sin((20 * u - 11.125) * c5)) / 2
+    : (Math.pow(2, -20 * u + 10) * Math.sin((20 * u - 11.125) * c5)) / 2 + 1;
+};
 
 const MATH_FUNCS = {
   'math.abs': ([a = 0]) => Math.abs(a),
@@ -307,6 +342,13 @@ const MATH_FUNCS = {
     for (let i = 0; i < count; i++) sum += Math.floor(lo + ctx.rand() * (hi - lo + 1));
     return sum;
   },
+  'math.ease_in_circ': easeLerp((u) => 1 - Math.sqrt(Math.max(0, 1 - u * u))),
+  'math.ease_in_out_back': easeLerp(easeInOutBackFn),
+  'math.ease_in_out_elastic': easeLerp(easeInOutElasticFn),
+  'math.ease_in_out_expo': easeLerp((u) => (u === 0 ? 0 : (u === 1 ? 1 : (u < 0.5 ? Math.pow(2, 20 * u - 10) / 2 : (2 - Math.pow(2, -20 * u + 10)) / 2)))),
+  'math.ease_in_out_sine': easeLerp((u) => 0.5 * (1 - Math.cos(Math.PI * u))),
+  'math.ease_in_quad': easeLerp((u) => u * u),
+  'math.ease_out_circ': easeLerp((u) => Math.sqrt(Math.max(0, 1 - (u - 1) * (u - 1)))),
   'math.exp': ([a = 0]) => Math.exp(a),
   'math.floor': ([a = 0]) => Math.floor(a),
   'math.hermite_blend': ([t = 0]) => 3 * t * t - 2 * t * t * t,
@@ -345,17 +387,24 @@ function toNum(v) {
 }
 
 /**
- * Evaluate a Molang number or string expression against optional bindings.
+ * Internal evaluator returning `{ value, vars, temps, error }`.
+ * When `catchStmtErrors` is true, earlier statement assignments are preserved if a later statement throws.
  */
-export function evalMolang(expr, env = {}) {
-  if (typeof expr === 'number') return Number.isFinite(expr) ? expr : 0;
-  if (typeof expr !== 'string') return 0;
+function evalMolangScope(expr, env = {}, catchStmtErrors = false) {
+  if (typeof expr === 'number') return { value: Number.isFinite(expr) ? expr : 0, vars: {}, temps: {}, error: null };
+  if (typeof expr !== 'string') return { value: 0, vars: {}, temps: {}, error: null };
   const trimmed = expr.trim();
-  if (!trimmed) return 0;
+  if (!trimmed) return { value: 0, vars: {}, temps: {}, error: null };
   const quickNum = Number(trimmed);
-  if (Number.isFinite(quickNum)) return quickNum;
+  if (Number.isFinite(quickNum)) return { value: quickNum, vars: {}, temps: {}, error: null };
 
-  const ast = parseMolang(trimmed);
+  let ast;
+  try {
+    ast = parseMolang(trimmed);
+  } catch (err) {
+    if (catchStmtErrors) return { value: 0, vars: {}, temps: {}, error: err?.message || String(err) };
+    throw err;
+  }
   const vars = Object.create(null);
   const temps = Object.create(null);
   const queries = Object.create(null);
@@ -384,7 +433,7 @@ export function evalMolang(expr, env = {}) {
 
   function getSymbol(name) {
     if (name === 'math.pi') return Math.PI;
-    if (name === 'this') return env.this ?? env.thisValue ?? 0;
+    if (name === 'this') return env.this ?? env.thisValue ?? env.this_value ?? 0;
     const dot = name.indexOf('.');
     if (dot === -1) return 0;
     const ns = name.slice(0, dot);
@@ -465,6 +514,20 @@ export function evalMolang(expr, env = {}) {
         }
         throw new Error(`Unknown Molang function '${node.name}'`);
       }
+      case 'arrow': {
+        // Struct/entity arrow operator (e.g. `c.owning_entity->v.foo`): check nested object in env or return 0
+        const dot = node.object.indexOf('.');
+        const ns = dot === -1 ? '' : node.object.slice(0, dot);
+        const key = dot === -1 ? node.object : node.object.slice(dot + 1);
+        const bag = ns === 'context' ? contexts : (ns === 'variable' ? vars : (ns === 'query' ? queries : null));
+        const target = bag?.[key];
+        if (target && typeof target === 'object' && node.member?.type === 'symbol') {
+          const md = node.member.name.indexOf('.');
+          const mKey = md === -1 ? node.member.name : node.member.name.slice(md + 1);
+          return target[mKey] ?? target[node.member.name] ?? 0;
+        }
+        return 0;
+      }
       case 'return':
         return { __return: true, value: run(node.expr) };
       default:
@@ -474,13 +537,109 @@ export function evalMolang(expr, env = {}) {
 
   let last = 0;
   for (const stmt of ast.stmts) {
-    const res = run(stmt);
+    let res;
+    if (catchStmtErrors) {
+      try {
+        res = run(stmt);
+      } catch (err) {
+        return {
+          value: typeof last === 'string' ? last : toNum(last),
+          vars: { ...vars },
+          temps: { ...temps },
+          error: err?.message || String(err),
+        };
+      }
+    } else {
+      res = run(stmt);
+    }
     if (res && typeof res === 'object' && res.__return) {
-      return typeof res.value === 'string' ? res.value : toNum(res.value);
+      return {
+        value: typeof res.value === 'string' ? res.value : toNum(res.value),
+        vars: { ...vars },
+        temps: { ...temps },
+        error: null,
+      };
     }
     last = res;
   }
-  return typeof last === 'string' ? last : toNum(last);
+  return {
+    value: typeof last === 'string' ? last : toNum(last),
+    vars: { ...vars },
+    temps: { ...temps },
+    error: null,
+  };
+}
+
+/**
+ * Evaluate a Molang number or string expression against optional bindings.
+ */
+export function evalMolang(expr, env = {}) {
+  return evalMolangScope(expr, env, false).value;
+}
+
+function splitTopLevelStatements(src) {
+  const parts = [];
+  let cur = '';
+  let depth = 0;
+  let inQuote = false;
+  let escaped = false;
+  for (let i = 0; i < src.length; i++) {
+    const ch = src[i];
+    if (inQuote) {
+      cur += ch;
+      if (escaped) escaped = false;
+      else if (ch === '\\') escaped = true;
+      else if (ch === "'") inQuote = false;
+      continue;
+    }
+    if (ch === "'") {
+      inQuote = true;
+      cur += ch;
+      continue;
+    }
+    if (ch === '{') depth++;
+    else if (ch === '}' && depth > 0) depth--;
+    if (ch === ';' && depth === 0) {
+      const t = cur.trim();
+      if (t) parts.push(t);
+      cur = '';
+      continue;
+    }
+    cur += ch;
+  }
+  const tail = cur.trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function copyLowerKeys(obj) {
+  const out = {};
+  for (const [k, v] of Object.entries(obj || {})) out[k.toLowerCase()] = v;
+  return out;
+}
+
+/**
+ * Evaluate a multi-statement Molang script (string or string[]) non-throwingly,
+ * chunking statements to stay under MAX_TOKENS and carrying `variable` / `temp` forward.
+ */
+export function evalMolangScript(script, env = {}) {
+  const src = Array.isArray(script)
+    ? script.filter((s) => s !== null && s !== undefined).map(String).join(' ')
+    : String(script ?? '');
+  const parts = splitTopLevelStatements(src);
+  let vars = copyLowerKeys(env.variable || env.v || {});
+  let temps = copyLowerKeys(env.temp || env.t || {});
+  let lastVal = 0;
+  let firstErr = null;
+  for (let i = 0; i < parts.length; i += 25) {
+    const chunk = parts.slice(i, i + 25).join('; ');
+    const r = evalMolangScope(chunk, { ...env, variable: vars, temp: temps }, true);
+    vars = { ...vars, ...copyLowerKeys(r.vars) };
+    temps = { ...temps, ...copyLowerKeys(r.temps) };
+    lastVal = r.value;
+    if (r.error && !firstErr) firstErr = r.error;
+  }
+  return { ok: !firstErr, value: lastVal, variable: vars, temp: temps, error: firstErr };
 }
 
 /**
@@ -515,6 +674,11 @@ export function validateMolang(expr) {
       if (n.type === 'symbol') {
         symbols.add(n.name);
         checkNs(n.name);
+      }
+      if (n.type === 'arrow') {
+        checkNs(n.object);
+        walk(n.member);
+        return;
       }
       if (n.type === 'call') {
         symbols.add(n.name);

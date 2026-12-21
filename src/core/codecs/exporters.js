@@ -5,7 +5,7 @@
 
 import {
   computeBoneWorldMatrices,
-  computeCubeWorldMatrix,
+  computeCubeRenderMatrix,
   m4FromPivotTransform,
   m4Identity,
   m4Mul,
@@ -16,6 +16,7 @@ import {
   v3Norm,
   v3Sub,
 } from '../math.js';
+import { decodePNG } from '../png.js';
 import { computeBoxUVRects } from '../uv.js';
 
 /**
@@ -32,7 +33,7 @@ export function triangulateProject(project, opts = {}) {
   for (const cube of project.cubes) {
     if (cube.export === false) continue;
     const boneMat = cube.bone ? boneMats.get(cube.bone.toLowerCase()) : null;
-    const worldMat = computeCubeWorldMatrix(cube, boneMat);
+    const worldMat = computeCubeRenderMatrix(project, cube, boneMat);
     const inf = cube.inflate || 0;
     const x0 = cube.from[0] - inf;
     const y0 = cube.from[1] - inf;
@@ -114,17 +115,51 @@ export function triangulateProject(project, opts = {}) {
     }
   }
 
-  // Emit double-sided textured quads for Bedrock `texture_meshes` so items like spear/bow/crossbow render visibly
+  // Emit clean-room 1-unit texel-extruded slabs for Bedrock `texture_meshes` (spear/bow/crossbow)
+  function resolveTextureForMesh(tm) {
+    if (opts.textures && tm.texture_name && opts.textures[tm.texture_name]?.rgba) {
+      return opts.textures[tm.texture_name];
+    }
+    if (opts.texture?.rgba && opts.texture.width && opts.texture.height) {
+      return opts.texture;
+    }
+    const embedded = (project.textures || []).find((t) => typeof t?.source === 'string' && t.source.startsWith('data:image/png;base64,'));
+    if (embedded) {
+      try {
+        return decodePNG(Buffer.from(embedded.source.slice('data:image/png;base64,'.length), 'base64'));
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function pushMeshQuad(out, label, boneName, faceName, pts, uvs, normal, worldMat, flipWinding) {
+    const wp = pts.map((p) => m4TransformPoint(worldMat, p));
+    const wnRaw = v3Norm(m4TransformDir(worldMat, normal));
+    const wn = flipWinding ? [-wnRaw[0], -wnRaw[1], -wnRaw[2]] : wnRaw;
+    const trisIdx = flipWinding ? [[0, 2, 1], [0, 3, 2]] : [[0, 1, 2], [0, 2, 3]];
+    for (const [ia, ib, ic] of trisIdx) {
+      out.push({
+        cube: label,
+        bone: boneName,
+        face: faceName,
+        positions: [wp[ia], wp[ib], wp[ic]],
+        uvs: [uvs[ia], uvs[ib], uvs[ic]],
+        normal: wn,
+      });
+    }
+  }
+
   for (const tm of project.texture_meshes || []) {
     if (tm.export === false) continue;
     const boneMat = (tm.bone ? boneMats.get(tm.bone.toLowerCase()) : null) || m4Identity();
     const scale = Array.isArray(tm.scale) ? tm.scale : [1, 1, 1];
     const lp = Array.isArray(tm.local_pivot) ? tm.local_pivot : [0, 0, 0];
-    const halfW = (project.texture_width || 16) * 0.5;
-    const height = project.texture_height || 16;
     const ox = tm.origin?.[0] || 0;
     const oy = tm.origin?.[1] || 0;
     const oz = tm.origin?.[2] || 0;
+    const flipWinding = ((Number(scale[0]) || 1) * (Number(scale[1]) || 1) * (Number(scale[2]) || 1)) < 0;
     const localMat = m4FromPivotTransform(
       [ox + lp[0], oy + lp[1], oz + lp[2]],
       tm.rotation || [0, 0, 0],
@@ -132,33 +167,77 @@ export function triangulateProject(project, opts = {}) {
       [0, 0, 0],
     );
     const worldMat = m4Mul(boneMat, localMat);
-    const corners = [
-      [ox - halfW, oy + height, oz],
-      [ox + halfW, oy + height, oz],
-      [ox + halfW, oy, oz],
-      [ox - halfW, oy, oz],
-    ].map((p) => m4TransformPoint(worldMat, p));
-    const quadUvs = [[0, 0], [1, 0], [1, 1], [0, 1]];
-    const nFront = v3Norm(m4TransformDir(worldMat, [0, 0, 1]));
-    const nBack = v3Norm(m4TransformDir(worldMat, [0, 0, -1]));
-    for (const [ia, ib, ic] of [[0, 1, 2], [0, 2, 3]]) {
-      triangles.push({
-        cube: tm.name || tm.texture_name || 'texture_mesh',
-        bone: tm.bone || 'bb_main',
-        face: 'south',
-        positions: [corners[ia], corners[ib], corners[ic]],
-        uvs: [quadUvs[ia], quadUvs[ib], quadUvs[ic]],
-        normal: nFront,
-      });
-      triangles.push({
-        cube: tm.name || tm.texture_name || 'texture_mesh',
-        bone: tm.bone || 'bb_main',
-        face: 'north',
-        positions: [corners[ic], corners[ib], corners[ia]],
-        uvs: [quadUvs[ic], quadUvs[ib], quadUvs[ia]],
-        normal: nBack,
-      });
+    const label = tm.name || tm.texture_name || 'texture_mesh';
+    const boneName = tm.bone || 'bb_main';
+    const img = resolveTextureForMesh(tm);
+
+    if (img && img.rgba && img.width > 0 && img.height > 0 && img.width <= 128 && img.height <= 128) {
+      const iw = img.width;
+      const ih = img.height;
+      const halfW = iw * 0.5;
+      const isOpaque = (px, py) => {
+        if (px < 0 || px >= iw || py < 0 || py >= ih) return false;
+        return img.rgba[(py * iw + px) * 4 + 3] > 16;
+      };
+      let emitted = 0;
+      for (let py = 0; py < ih; py++) {
+        for (let px = 0; px < iw; px++) {
+          if (!isOpaque(px, py)) continue;
+          const x0 = ox - halfW + px;
+          const x1 = x0 + 1;
+          const y1 = oy + ih - py;
+          const y0 = y1 - 1;
+          const z0 = oz - 0.5;
+          const z1 = oz + 0.5;
+          const u0 = px / iw;
+          const u1 = (px + 1) / iw;
+          const v0 = py / ih;
+          const v1 = (py + 1) / ih;
+          // Inset side-wall UVs to avoid collinear texel-edge sawtooth bleed
+          const su0 = (px + 0.15) / iw;
+          const su1 = (px + 0.85) / iw;
+          const sv0 = (py + 0.15) / ih;
+          const sv1 = (py + 0.85) / ih;
+          const sideUvs = [[su0, sv0], [su1, sv0], [su1, sv1], [su0, sv1]];
+
+          // Front (+Z) & Back (-Z)
+          pushMeshQuad(triangles, label, boneName, 'south', [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]], [[u0, v0], [u1, v0], [u1, v1], [u0, v1]], [0, 0, 1], worldMat, flipWinding);
+          pushMeshQuad(triangles, label, boneName, 'north', [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]], [[u1, v0], [u0, v0], [u0, v1], [u1, v1]], [0, 0, -1], worldMat, flipWinding);
+          // Neighbor-culled extrusion edges
+          if (!isOpaque(px - 1, py)) {
+            pushMeshQuad(triangles, label, boneName, 'west', [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]], sideUvs, [-1, 0, 0], worldMat, flipWinding);
+          }
+          if (!isOpaque(px + 1, py)) {
+            pushMeshQuad(triangles, label, boneName, 'east', [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]], sideUvs, [1, 0, 0], worldMat, flipWinding);
+          }
+          if (!isOpaque(px, py - 1)) {
+            pushMeshQuad(triangles, label, boneName, 'up', [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], sideUvs, [0, 1, 0], worldMat, flipWinding);
+          }
+          if (!isOpaque(px, py + 1)) {
+            pushMeshQuad(triangles, label, boneName, 'down', [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]], sideUvs, [0, -1, 0], worldMat, flipWinding);
+          }
+          emitted++;
+        }
+      }
+      if (emitted > 0) continue;
     }
+
+    // Fallback 12-triangle unit-thick slab when no pixel alpha map is available
+    const halfW = (project.texture_width || 16) * 0.5;
+    const height = project.texture_height || 16;
+    const x0 = ox - halfW;
+    const x1 = ox + halfW;
+    const y0 = oy;
+    const y1 = oy + height;
+    const z0 = oz - 0.5;
+    const z1 = oz + 0.5;
+    const q = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    pushMeshQuad(triangles, label, boneName, 'south', [[x0, y1, z1], [x1, y1, z1], [x1, y0, z1], [x0, y0, z1]], q, [0, 0, 1], worldMat, flipWinding);
+    pushMeshQuad(triangles, label, boneName, 'north', [[x1, y1, z0], [x0, y1, z0], [x0, y0, z0], [x1, y0, z0]], q, [0, 0, -1], worldMat, flipWinding);
+    pushMeshQuad(triangles, label, boneName, 'west', [[x0, y1, z0], [x0, y1, z1], [x0, y0, z1], [x0, y0, z0]], q, [-1, 0, 0], worldMat, flipWinding);
+    pushMeshQuad(triangles, label, boneName, 'east', [[x1, y1, z1], [x1, y1, z0], [x1, y0, z0], [x1, y0, z1]], q, [1, 0, 0], worldMat, flipWinding);
+    pushMeshQuad(triangles, label, boneName, 'up', [[x0, y1, z0], [x1, y1, z0], [x1, y1, z1], [x0, y1, z1]], q, [0, 1, 0], worldMat, flipWinding);
+    pushMeshQuad(triangles, label, boneName, 'down', [[x0, y0, z1], [x1, y0, z1], [x1, y0, z0], [x0, y0, z0]], q, [0, -1, 0], worldMat, flipWinding);
   }
 
   return triangles;

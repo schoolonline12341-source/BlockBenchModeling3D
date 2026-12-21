@@ -260,60 +260,86 @@ export function validateProject(project, opts = {}) {
     }
   }
 
-  // Locators duplicate check (scoped per bone — two bones may legitimately share a locator name) + missing bone & `_null_` collisions
-  const seenLocs = new Map();
-  const nullsByBoneKey = new Map();
+  // Locators / null_objects / texture_meshes: missing-bone errors + per-bone export-aware `_null_` key collision check
+  const isMissingExportBone = (boneRef) =>
+    Boolean(boneRef && String(boneRef).toLowerCase() !== 'bb_main' && !boneMap.has(String(boneRef).toLowerCase()));
+  const locatorKeysByBone = new Map();
+  const boneDispName = new Map();
+  for (const b of project.bones) boneDispName.set(b.name.toLowerCase(), b.name);
+
+  const registerLocatorKey = (item, exportedKey) => {
+    if (item.export === false) return;
+    const bKey = String(item.bone || 'bb_main').toLowerCase();
+    if (!locatorKeysByBone.has(bKey)) locatorKeysByBone.set(bKey, new Map());
+    const map = locatorKeysByBone.get(bKey);
+    map.set(exportedKey, (map.get(exportedKey) || 0) + 1);
+  };
+
   for (const nul of project.null_objects || []) {
-    const bk = (nul.bone || 'bb_main').toLowerCase();
-    if (nul.bone && !boneMap.has(nul.bone.toLowerCase())) {
+    if (nul.export === false) continue;
+    if (isMissingExportBone(nul.bone)) {
       issues.push({
         check: 'orphan_null_object',
-        severity: 'warning',
+        severity: 'error',
         target: nul.name,
-        message: `Null object '${nul.name}' references missing bone '${nul.bone}'.`,
+        message: `Null object '${nul.name}' references missing bone '${nul.bone}'. It is omitted from exported .geo.json.`,
       });
     }
-    if (!nullsByBoneKey.has(bk)) nullsByBoneKey.set(bk, new Set());
-    nullsByBoneKey.get(bk).add(nul.name);
+    registerLocatorKey(nul, `_null_${nul.name}`);
   }
   for (const tm of project.texture_meshes || []) {
-    if (tm.bone && !boneMap.has(tm.bone.toLowerCase())) {
+    if (tm.export === false) continue;
+    if (isMissingExportBone(tm.bone)) {
       issues.push({
         check: 'orphan_texture_mesh',
-        severity: 'warning',
+        severity: 'error',
         target: tm.name || tm.texture_name,
-        message: `Texture mesh '${tm.name || tm.texture_name}' references missing bone '${tm.bone}'.`,
+        message: `Texture mesh '${tm.name || tm.texture_name}' references missing bone '${tm.bone}'. It is omitted from exported .geo.json.`,
       });
     }
   }
   for (const loc of project.locators || []) {
-    if (loc.bone && !boneMap.has(loc.bone.toLowerCase())) {
+    if (loc.export === false) continue;
+    if (isMissingExportBone(loc.bone)) {
       issues.push({
         check: 'orphan_locator',
-        severity: 'warning',
+        severity: 'error',
         target: loc.name,
-        message: `Locator '${loc.name}' references missing bone '${loc.bone}'.`,
+        message: `Locator '${loc.name}' references missing bone '${loc.bone}'. It is omitted from exported .geo.json.`,
       });
     }
-    const bk = (loc.bone || 'bb_main').toLowerCase();
-    if (loc.name.startsWith('_null_') && nullsByBoneKey.get(bk)?.has(loc.name.slice(6))) {
-      issues.push({
-        check: 'null_locator_collision',
-        severity: 'warning',
-        target: loc.name,
-        message: `Locator '${loc.name}' collides with null object '${loc.name.slice(6)}' on bone '${loc.bone || 'bb_main'}'.`,
-      });
-    }
-    const key = `${bk}:${loc.name}`;
-    seenLocs.set(key, (seenLocs.get(key) || 0) + 1);
+    registerLocatorKey(loc, loc.name);
   }
-  for (const [key, cnt] of seenLocs) {
-    if (cnt > 1) {
+  for (const [bKey, keyMap] of locatorKeysByBone) {
+    for (const [outKey, count] of keyMap) {
+      if (count > 1) {
+        const bLabel = boneDispName.get(bKey) || 'bb_main';
+        issues.push({
+          check: 'duplicate_locator',
+          severity: 'warning',
+          target: outKey,
+          message: `Locator key '${outKey}' is written ${count} times on bone '${bLabel}' — earlier locators on that bone are overwritten in exported bone.locators (includes '_null_<name>' keys from null_objects).`,
+        });
+      }
+    }
+  }
+
+  // Format-scope advisories for entity formats (never throw; block/voxel workflows stay clean)
+  if (project.format !== 'bedrock_block') {
+    if (Object.keys(project.display_transforms || {}).length > 0) {
       issues.push({
-        check: 'duplicate_locator',
+        check: 'entity_format_scope',
         severity: 'warning',
-        target: key,
-        message: `Duplicate locator '${key}' on the same bone (${cnt} occurrences).`,
+        target: 'display_transforms',
+        message: 'display_transforms (item_display_transforms) is an item/block display feature and is omitted on default entity geometries; remove it from entity models or use format bedrock_block.',
+      });
+    }
+    if ((project.bounding_boxes || []).some((b) => b.export !== false)) {
+      issues.push({
+        check: 'entity_format_scope',
+        severity: 'info',
+        target: 'bounding_boxes',
+        message: 'bounding_boxes are voxel_shape/.bbmodel bounding volumes, not entity collision boxes (entity hitboxes live in behavior pack minecraft:collision_box) and are not exported into .geo.json or rendered.',
       });
     }
   }
@@ -391,12 +417,21 @@ export function validateProject(project, opts = {}) {
         });
       }
       for (const [ch, kfs] of Object.entries(b.channels || {})) {
+        const badModes = [...new Set(kfs.map((k) => k.interpolation).filter((m) => m !== undefined && m !== null && !['linear', 'catmullrom', 'step', 'bezier'].includes(m)))];
+        if (badModes.length > 0) {
+          issues.push({
+            check: 'invalid_interpolation',
+            severity: 'warning',
+            target: `${anim.name}.${bName}.${ch}`,
+            message: `Channel '${ch}' on bone '${bName}' uses non-standard interpolation '${badModes.join(', ')}' (supported: linear, catmullrom, step, bezier; bezier is baked to linear on Bedrock export).`,
+          });
+        }
         if (kfs.some((k) => k.interpolation === 'bezier')) {
           issues.push({
             check: 'bezier_baked',
             severity: 'warning',
             target: `${anim.name}.${bName}.${ch}`,
-            message: `Bezier keyframes on '${bName}.${ch}' are not valid in Bedrock actor_animation:1.8.0 and will be compiled as linear.`,
+            message: `Bezier keyframes on '${bName}.${ch}' are not valid in Bedrock actor_animation:1.8.0 and will be baked to linear keyframes on export.`,
           });
         }
         if (kfs.some((k) => k.interpolation === 'catmullrom')) {
@@ -406,6 +441,15 @@ export function validateProject(project, opts = {}) {
               severity: 'warning',
               target: `${anim.name}.${bName}.${ch}`,
               message: `Catmull-Rom channel '${ch}' on bone '${bName}' has fewer than 3 keyframes; endpoints may interpolate unexpectedly.`,
+            });
+          }
+          const hasMolang = kfs.some((k) => [...(k.pre || []), ...(k.post || [])].some((v) => typeof v === 'string' && !Number.isFinite(Number(v))));
+          if (hasMolang) {
+            issues.push({
+              check: 'catmullrom_keyframes',
+              severity: 'warning',
+              target: `${anim.name}.${bName}.${ch}`,
+              message: `Catmull-Rom channel '${ch}' on bone '${bName}' mixes non-numeric Molang expressions with catmullrom interpolation.`,
             });
           }
         }

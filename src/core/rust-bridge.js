@@ -1,9 +1,9 @@
 /**
  * Optional native accelerator bridge to `rust/bedrock-core/target/release/bedrock-core`.
- * Falls back cleanly and transparently to the built-in Node.js 22 engine when not compiled.
+ * Note: the built-in Node.js engine executes all modeling operations by default.
  */
 
-import { existsSync } from 'node:fs';
+import { existsSync, statSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { resolve, dirname } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -11,10 +11,18 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const DEFAULT_BIN = resolve(__dirname, '../../rust/bedrock-core/target/release/bedrock-core');
 
+function isRegularFile(path) {
+  try {
+    return Boolean(path && existsSync(path) && statSync(path).isFile());
+  } catch {
+    return false;
+  }
+}
+
 export function getRustBinaryPath() {
   const custom = process.env.BEDROCK_RUST_BIN;
-  if (custom && existsSync(custom)) return custom;
-  if (existsSync(DEFAULT_BIN)) return DEFAULT_BIN;
+  if (custom) return isRegularFile(custom) ? custom : null;
+  if (isRegularFile(DEFAULT_BIN)) return DEFAULT_BIN;
   return null;
 }
 
@@ -37,4 +45,17 @@ export function runRustAccel(command, payload) {
     stdio: ['pipe', 'pipe', 'pipe'],
   });
   return JSON.parse(raw);
+}
+
+/**
+ * Safe wrapper that falls back to `fallbackFn()` whenever Rust is absent, exits non-zero, or emits invalid JSON.
+ */
+export function runRustAccelSafe(command, payload, fallbackFn) {
+  try {
+    const out = runRustAccel(command, payload);
+    if (out !== null) return out;
+  } catch {
+    // Fall through cleanly to JS implementation
+  }
+  return fallbackFn();
 }

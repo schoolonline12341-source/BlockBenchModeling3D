@@ -3,6 +3,7 @@
  * auto-format detection/parsing, and bounded Undo/Redo session history.
  */
 
+import { randomUUID } from 'node:crypto';
 import {
   DISPLAY_SLOTS,
   FACE_NAMES,
@@ -176,17 +177,17 @@ export function createPresetProject(preset = 'humanoid', identifier = null) {
 
 function collectBoneSubtree(project, rootName) {
   const result = [];
-  const queue = [rootName];
+  const queue = [String(rootName || '').toLowerCase()];
   const seen = new Set();
   while (queue.length > 0) {
-    const cur = queue.shift();
-    if (seen.has(cur)) continue;
-    seen.add(cur);
-    const b = project.bones.find((x) => x.name === cur);
+    const curLower = queue.shift();
+    if (!curLower || seen.has(curLower)) continue;
+    seen.add(curLower);
+    const b = project.bones.find((x) => x.name.toLowerCase() === curLower);
     if (!b) continue;
     result.push(b);
     for (const child of project.bones) {
-      if (child.parent === cur) queue.push(child.name);
+      if (child.parent && child.parent.toLowerCase() === curLower) queue.push(child.name.toLowerCase());
     }
   }
   return result;
@@ -214,6 +215,13 @@ function ensureUniqueName(base, used) {
   return `${base}_${i}`;
 }
 
+function ensureUniqueNameCI(base, usedLower) {
+  if (!usedLower.has(base.toLowerCase())) return base;
+  let i = 2;
+  while (usedLower.has(`${base}_${i}`.toLowerCase())) i++;
+  return `${base}_${i}`;
+}
+
 function mirrorPerFaceUVs(faces) {
   const src = structuredClone(faces || {});
   const out = {};
@@ -221,11 +229,13 @@ function mirrorPerFaceUVs(faces) {
     const srcName = fn === 'east' ? 'west' : (fn === 'west' ? 'east' : fn);
     const f = src[srcName];
     if (!f) continue;
-    // Flip horizontal UV direction on mirrored per-face cubes
+    const r = ((Number(f.rotation) || 0) % 360 + 360) % 360;
+    // Flip horizontal UV direction and reflect face UV rotation across X
     out[fn] = {
       ...f,
       uv: [f.uv[0] + f.uv_size[0], f.uv[1]],
       uv_size: [-f.uv_size[0], f.uv_size[1]],
+      rotation: (360 - r) % 360,
     };
   }
   return out;
@@ -254,23 +264,24 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
   const mirrorX = Boolean(opts.mirror);
   const subtree = collectBoneSubtree(project, boneName);
   if (subtree.length === 0) throw new Error(`Bone '${boneName}' not found`);
-  const targetRoot = newName || (mirrorX ? deriveMirroredName(boneName, boneName, `${boneName}_mirrored`) : `${boneName}_copy`);
-  if (project.bones.some((b) => b.name === targetRoot)) {
+  const actualRoot = subtree[0].name;
+  const targetRoot = newName || (mirrorX ? deriveMirroredName(actualRoot, actualRoot, `${actualRoot}_mirrored`) : `${actualRoot}_copy`);
+  if (project.bones.some((b) => b.name.toLowerCase() === targetRoot.toLowerCase())) {
     throw new Error(`Target bone '${targetRoot}' already exists`);
   }
 
-  const usedBones = new Set(project.bones.map((b) => b.name));
-  const usedCubes = new Set(project.cubes.map((c) => c.name));
-  const usedLocs = new Set(project.locators.map((l) => l.name));
-  const usedNulls = new Set((project.null_objects || []).map((n) => n.name));
-  const usedTexMeshes = new Set((project.texture_meshes || []).map((t) => t.name));
+  const usedBones = new Set(project.bones.map((b) => b.name.toLowerCase()));
+  const usedCubes = new Set(project.cubes.map((c) => c.name.toLowerCase()));
+  const usedLocs = new Set(project.locators.map((l) => l.name.toLowerCase()));
+  const usedNulls = new Set((project.null_objects || []).map((n) => n.name.toLowerCase()));
+  const usedTexMeshes = new Set((project.texture_meshes || []).map((t) => (t.name || '').toLowerCase()));
   const boneNameMap = new Map();
   for (const sb of subtree) {
-    const mapped = sb.name === boneName
+    const mapped = sb.name.toLowerCase() === actualRoot.toLowerCase()
       ? targetRoot
-      : ensureUniqueName(mirrorX ? deriveMirroredName(sb.name, boneName, targetRoot) : `${sb.name}_copy`, usedBones);
-    usedBones.add(mapped);
-    boneNameMap.set(sb.name, mapped);
+      : ensureUniqueNameCI(mirrorX ? deriveMirroredName(sb.name, actualRoot, targetRoot) : `${sb.name}_copy`, usedBones);
+    usedBones.add(mapped.toLowerCase());
+    boneNameMap.set(sb.name.toLowerCase(), mapped);
   }
 
   const createdBones = [];
@@ -280,11 +291,12 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
   const createdTexMeshes = [];
 
   for (const sb of subtree) {
-    const mappedParent = sb.name === boneName
+    const sbLower = sb.name.toLowerCase();
+    const mappedParent = sbLower === actualRoot.toLowerCase()
       ? (opts.parent !== undefined ? opts.parent : sb.parent)
-      : (boneNameMap.get(sb.parent) || sb.parent);
+      : (boneNameMap.get((sb.parent || '').toLowerCase()) || sb.parent);
     const nb = createBone({
-      name: boneNameMap.get(sb.name),
+      name: boneNameMap.get(sbLower),
       parent: mappedParent,
       origin: mirrorX ? [-sb.origin[0], sb.origin[1], sb.origin[2]] : [...sb.origin],
       rotation: mirrorX ? [sb.rotation[0], -sb.rotation[1], -sb.rotation[2]] : [...sb.rotation],
@@ -298,12 +310,12 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
     project.bones.push(nb);
     createdBones.push(nb);
 
-    for (const c of project.cubes.filter((x) => x.bone === sb.name)) {
-      const cName = ensureUniqueName(
-        mirrorX ? deriveMirroredName(c.name, boneName, targetRoot) : `${c.name}_copy`,
+    for (const c of project.cubes.filter((x) => (x.bone || '').toLowerCase() === sbLower)) {
+      const cName = ensureUniqueNameCI(
+        mirrorX ? deriveMirroredName(c.name, actualRoot, targetRoot) : `${c.name}_copy`,
         usedCubes,
       );
-      usedCubes.add(cName);
+      usedCubes.add(cName.toLowerCase());
       const nc = createCube({
         name: cName,
         bone: nb.name,
@@ -322,12 +334,12 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
       createdCubes.push(nc);
     }
 
-    for (const l of project.locators.filter((x) => x.bone === sb.name)) {
-      const lName = ensureUniqueName(
-        mirrorX ? deriveMirroredName(l.name, boneName, targetRoot) : `${l.name}_copy`,
+    for (const l of project.locators.filter((x) => (x.bone || '').toLowerCase() === sbLower)) {
+      const lName = ensureUniqueNameCI(
+        mirrorX ? deriveMirroredName(l.name, actualRoot, targetRoot) : `${l.name}_copy`,
         usedLocs,
       );
-      usedLocs.add(lName);
+      usedLocs.add(lName.toLowerCase());
       const nl = createLocator({
         name: lName,
         bone: nb.name,
@@ -340,12 +352,12 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
       createdLocators.push(nl);
     }
 
-    for (const n of (project.null_objects || []).filter((x) => x.bone === sb.name)) {
-      const nName = ensureUniqueName(
-        mirrorX ? deriveMirroredName(n.name, boneName, targetRoot) : `${n.name}_copy`,
+    for (const n of (project.null_objects || []).filter((x) => (x.bone || '').toLowerCase() === sbLower)) {
+      const nName = ensureUniqueNameCI(
+        mirrorX ? deriveMirroredName(n.name, actualRoot, targetRoot) : `${n.name}_copy`,
         usedNulls,
       );
-      usedNulls.add(nName);
+      usedNulls.add(nName.toLowerCase());
       const nn = createNullObject({
         name: nName,
         bone: nb.name,
@@ -356,12 +368,12 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
       createdNulls.push(nn);
     }
 
-    for (const tm of (project.texture_meshes || []).filter((x) => x.bone === sb.name)) {
-      const tmName = ensureUniqueName(
-        mirrorX ? deriveMirroredName(tm.name, boneName, targetRoot) : `${tm.name}_copy`,
+    for (const tm of (project.texture_meshes || []).filter((x) => (x.bone || '').toLowerCase() === sbLower)) {
+      const tmName = ensureUniqueNameCI(
+        mirrorX ? deriveMirroredName(tm.name, actualRoot, targetRoot) : `${tm.name}_copy`,
         usedTexMeshes,
       );
-      usedTexMeshes.add(tmName);
+      usedTexMeshes.add(tmName.toLowerCase());
       const ntm = createTextureMesh({
         name: tmName,
         bone: nb.name,
@@ -369,7 +381,7 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
         origin: mirrorX ? [-tm.origin[0], tm.origin[1], tm.origin[2]] : [...tm.origin],
         rotation: mirrorX ? [tm.rotation[0], -tm.rotation[1], -tm.rotation[2]] : [...tm.rotation],
         local_pivot: mirrorX ? [-tm.local_pivot[0], tm.local_pivot[1], tm.local_pivot[2]] : [...tm.local_pivot],
-        scale: [...tm.scale],
+        scale: mirrorX ? [-tm.scale[0], tm.scale[1], tm.scale[2]] : [...tm.scale],
         export: tm.export !== false,
       });
       project.texture_meshes.push(ntm);
@@ -384,7 +396,7 @@ export function duplicateBoneSubtree(project, boneName, newName, opts = {}) {
     locators_created: createdLocators.length,
     null_objects_created: createdNulls.length,
     texture_meshes_created: createdTexMeshes.length,
-    bone_map: Object.fromEntries(boneNameMap),
+    bone_map: Object.fromEntries(subtree.map((sb) => [sb.name, boneNameMap.get(sb.name.toLowerCase())])),
   };
 }
 
@@ -397,12 +409,15 @@ export function mirrorBoneAcrossX(project, boneName, newName) {
 
 function ensureAnimation(project, animName) {
   if (!project.animations) project.animations = [];
-  let anim = project.animations.find((a) => a.name === animName);
+  const rawName = String(animName || 'animation.model.idle').trim();
+  const fullName = rawName.startsWith('animation.') ? rawName : `animation.${rawName}`;
+  let anim = project.animations.find((a) => a.name === fullName || a.name === rawName);
   if (!anim) {
     anim = {
-      name: animName,
+      name: fullName,
       loop: 'loop',
       length: 0,
+      length_explicit: false,
       override: false,
       start_delay: null,
       loop_delay: null,
@@ -441,23 +456,27 @@ export function applyProjectOp(project, op) {
       return bone;
     }
     case 'update_bone': {
-      const bone = project.bones.find((b) => b.name === (op.target || op.name));
-      if (!bone) throw new Error(`Bone '${op.target || op.name}' not found`);
+      const targetName = op.target || op.name;
+      const bone = project.bones.find((b) => b.name.toLowerCase() === String(targetName || '').toLowerCase());
+      if (!bone) throw new Error(`Bone '${targetName}' not found`);
       const oldName = bone.name;
+      const oldLower = oldName.toLowerCase();
       if (op.new_name && op.new_name !== oldName) {
-        if (project.bones.some((b) => b.name.toLowerCase() === String(op.new_name).toLowerCase())) {
+        if (project.bones.some((b) => b !== bone && b.name.toLowerCase() === String(op.new_name).toLowerCase())) {
           throw new Error(`Bone '${op.new_name}' already exists`);
         }
         bone.name = String(op.new_name);
-        for (const c of project.cubes) if (c.bone === oldName) c.bone = bone.name;
-        for (const l of project.locators) if (l.bone === oldName) l.bone = bone.name;
-        for (const n of project.null_objects) if (n.bone === oldName) n.bone = bone.name;
-        for (const t of project.texture_meshes) if (t.bone === oldName) t.bone = bone.name;
-        for (const b of project.bones) if (b.parent === oldName) b.parent = bone.name;
+        for (const c of project.cubes) if (c.bone && c.bone.toLowerCase() === oldLower) c.bone = bone.name;
+        for (const l of project.locators) if (l.bone && l.bone.toLowerCase() === oldLower) l.bone = bone.name;
+        for (const n of project.null_objects) if (n.bone && n.bone.toLowerCase() === oldLower) n.bone = bone.name;
+        for (const t of project.texture_meshes) if (t.bone && t.bone.toLowerCase() === oldLower) t.bone = bone.name;
+        for (const b of project.bones) if (b.parent && b.parent.toLowerCase() === oldLower) b.parent = bone.name;
         for (const anim of project.animations || []) {
-          if (anim.bones && Object.prototype.hasOwnProperty.call(anim.bones, oldName)) {
-            anim.bones[bone.name] = anim.bones[oldName];
-            delete anim.bones[oldName];
+          if (!anim.bones) continue;
+          const matchKey = Object.keys(anim.bones).find((k) => k.toLowerCase() === oldLower);
+          if (matchKey) {
+            anim.bones[bone.name] = anim.bones[matchKey];
+            if (matchKey !== bone.name) delete anim.bones[matchKey];
           }
         }
       }
@@ -473,9 +492,11 @@ export function applyProjectOp(project, op) {
         const prevInf = bone.inflate ?? 0;
         const nextInf = Number(op.inflate);
         bone.inflate = nextInf;
-        // Cascade inflate updates to cubes on this bone that inherited the previous inflate (matching Blockbench import behavior)
+        const scope = op.recursive
+          ? new Set(collectBoneSubtree(project, bone.name).map((b) => b.name.toLowerCase()))
+          : new Set([bone.name.toLowerCase()]);
         for (const c of project.cubes) {
-          if (c.bone === bone.name && (c.inflate === prevInf || (!c.inflate && prevInf === 0))) {
+          if (c.bone && scope.has(c.bone.toLowerCase()) && (c.inflate === prevInf || (!c.inflate && prevInf === 0) || op.force_inflate)) {
             c.inflate = nextInf;
           }
         }
@@ -483,33 +504,64 @@ export function applyProjectOp(project, op) {
       return bone;
     }
     case 'remove_bone': {
-      const idx = project.bones.findIndex((b) => b.name === op.name);
+      const targetLower = String(op.name || '').toLowerCase();
+      const idx = project.bones.findIndex((b) => b.name.toLowerCase() === targetLower);
       if (idx === -1) throw new Error(`Bone '${op.name}' not found`);
       const removedBone = project.bones[idx];
+      const remLower = removedBone.name.toLowerCase();
       if (op.cascade !== false) {
-        const sub = new Set(collectBoneSubtree(project, op.name).map((b) => b.name));
-        project.bones = project.bones.filter((b) => !sub.has(b.name));
-        project.cubes = project.cubes.filter((c) => !sub.has(c.bone));
-        project.locators = project.locators.filter((l) => !sub.has(l.bone));
-        project.null_objects = project.null_objects.filter((n) => !sub.has(n.bone));
-        project.texture_meshes = project.texture_meshes.filter((t) => !sub.has(t.bone));
-        return { removed: [...sub] };
+        const subBones = collectBoneSubtree(project, removedBone.name);
+        const subLower = new Set(subBones.map((b) => b.name.toLowerCase()));
+        project.bones = project.bones.filter((b) => !subLower.has(b.name.toLowerCase()));
+        project.cubes = project.cubes.filter((c) => !subLower.has((c.bone || '').toLowerCase()));
+        project.locators = project.locators.filter((l) => !subLower.has((l.bone || '').toLowerCase()));
+        project.null_objects = project.null_objects.filter((n) => !subLower.has((n.bone || '').toLowerCase()));
+        project.texture_meshes = project.texture_meshes.filter((t) => !subLower.has((t.bone || '').toLowerCase()));
+        for (const anim of project.animations || []) {
+          if (!anim.bones) continue;
+          for (const bk of Object.keys(anim.bones)) {
+            if (subLower.has(bk.toLowerCase())) delete anim.bones[bk];
+          }
+        }
+        return { removed: subBones.map((b) => b.name) };
       }
-      const reparent = removedBone.parent || null;
+      let reparent = removedBone.parent || null;
+      if (op.reparent_to !== undefined) {
+        if (op.reparent_to === null || op.reparent_to === '') {
+          reparent = null;
+        } else {
+          const target = project.bones.find((b) => b.name.toLowerCase() === String(op.reparent_to).toLowerCase());
+          if (!target) throw new Error(`reparent_to bone '${op.reparent_to}' not found`);
+          if (target.name.toLowerCase() === remLower) throw new Error(`Cannot reparent bone '${removedBone.name}' to itself`);
+          reparent = target.name;
+        }
+      }
       project.bones.splice(idx, 1);
-      for (const b of project.bones) if (b.parent === op.name) b.parent = reparent;
-      for (const c of project.cubes) if (c.bone === op.name) c.bone = reparent;
-      for (const l of project.locators) if (l.bone === op.name) l.bone = reparent;
-      for (const n of project.null_objects) if (n.bone === op.name) n.bone = reparent;
-      for (const t of project.texture_meshes) if (t.bone === op.name) t.bone = reparent;
-      return { removed: op.name, reparented_children_to: reparent };
+      for (const b of project.bones) if (b.parent && b.parent.toLowerCase() === remLower) b.parent = reparent;
+      for (const c of project.cubes) if (c.bone && c.bone.toLowerCase() === remLower) c.bone = reparent;
+      for (const l of project.locators) if (l.bone && l.bone.toLowerCase() === remLower) l.bone = reparent;
+      for (const n of project.null_objects) if (n.bone && n.bone.toLowerCase() === remLower) n.bone = reparent;
+      for (const t of project.texture_meshes) if (t.bone && t.bone.toLowerCase() === remLower) t.bone = reparent;
+      for (const anim of project.animations || []) {
+        if (!anim.bones) continue;
+        for (const bk of Object.keys(anim.bones)) {
+          if (bk.toLowerCase() === remLower) delete anim.bones[bk];
+        }
+      }
+      return { removed: removedBone.name, reparented_children_to: reparent };
     }
     case 'duplicate_bone':
       return duplicateBoneSubtree(project, op.bone || op.name, op.new_name, { mirror: false, parent: op.parent });
     case 'mirror_bone':
       return mirrorBoneAcrossX(project, op.bone || op.name, op.new_name);
     case 'add_cube': {
-      const cube = createCube(op);
+      const parentBone = op.bone
+        ? project.bones.find((b) => b.name.toLowerCase() === String(op.bone).toLowerCase())
+        : null;
+      const cubeOpts = (op.inflate === undefined && parentBone && parentBone.inflate)
+        ? { ...op, inflate: parentBone.inflate }
+        : op;
+      const cube = createCube(cubeOpts);
       project.cubes.push(cube);
       return cube;
     }
@@ -522,18 +574,28 @@ export function applyProjectOp(project, op) {
       if (!src) throw new Error(`Cube '${op.target || op.name || op.uuid}' not found`);
       const used = new Set(project.cubes.map((c) => c.name));
       const offset = Array.isArray(op.offset) ? op.offset.map(Number) : [0, 0, 0];
+      const mirrorX = Boolean(op.mirror);
       const dup = createCube({
         name: ensureUniqueName(op.new_name || `${src.name}_copy`, used),
         bone: op.bone !== undefined ? op.bone : src.bone,
-        from: [src.from[0] + offset[0], src.from[1] + offset[1], src.from[2] + offset[2]],
-        to: [src.to[0] + offset[0], src.to[1] + offset[1], src.to[2] + offset[2]],
-        origin: [src.origin[0] + offset[0], src.origin[1] + offset[1], src.origin[2] + offset[2]],
-        rotation: op.rotation ? op.rotation.map(Number) : [...src.rotation],
+        from: mirrorX
+          ? [-src.to[0] + offset[0], src.from[1] + offset[1], src.from[2] + offset[2]]
+          : [src.from[0] + offset[0], src.from[1] + offset[1], src.from[2] + offset[2]],
+        to: mirrorX
+          ? [-src.from[0] + offset[0], src.to[1] + offset[1], src.to[2] + offset[2]]
+          : [src.to[0] + offset[0], src.to[1] + offset[1], src.to[2] + offset[2]],
+        origin: mirrorX
+          ? [-src.origin[0] + offset[0], src.origin[1] + offset[1], src.origin[2] + offset[2]]
+          : [src.origin[0] + offset[0], src.origin[1] + offset[1], src.origin[2] + offset[2]],
+        rotation: op.rotation
+          ? op.rotation.map(Number)
+          : (mirrorX ? [src.rotation[0], -src.rotation[1], -src.rotation[2]] : [...src.rotation]),
         inflate: op.inflate !== undefined ? Number(op.inflate) : src.inflate,
         box_uv: src.box_uv,
         uv_offset: [...(src.uv_offset || [0, 0])],
-        mirror_uv: op.mirror_uv !== undefined ? Boolean(op.mirror_uv) : src.mirror_uv,
-        faces: structuredClone(src.faces),
+        mirror_uv: op.mirror_uv !== undefined ? Boolean(op.mirror_uv) : (mirrorX ? !src.mirror_uv : src.mirror_uv),
+        faces: (mirrorX && !src.box_uv) ? mirrorPerFaceUVs(src.faces) : structuredClone(src.faces),
+        export: op.export !== undefined ? Boolean(op.export) : src.export !== false,
       });
       project.cubes.push(dup);
       return dup;
@@ -551,12 +613,13 @@ export function applyProjectOp(project, op) {
       if (op.bone !== undefined) cube.bone = op.bone;
       if (op.new_name) cube.name = String(op.new_name);
       else if (op.target && op.name) cube.name = String(op.name);
+      if (op.export !== undefined) cube.export = Boolean(op.export);
       if (op.box_uv !== undefined) {
         const wasBox = cube.box_uv;
         cube.box_uv = Boolean(op.box_uv);
+        // Bake AFTER applying from/to/uv_offset/mirror_uv edits above so baked face rects reflect the updated cube
         if (wasBox && !cube.box_uv) populatePerFaceFromBoxUV(cube);
       }
-      if (op.export !== undefined) cube.export = Boolean(op.export);
       return cube;
     }
     case 'remove_cube': {
@@ -585,9 +648,24 @@ export function applyProjectOp(project, op) {
       const targetName = op.cube || op.target;
       const targets = op.uuid
         ? project.cubes.filter((c) => c.uuid === op.uuid)
-        : project.cubes.filter((c) => (targetName === '*' || targetName === 'all' || c.name === targetName) && (!op.bone || c.bone === op.bone));
+        : project.cubes.filter((c) => (targetName === '*' || targetName === 'all' || c.name === targetName) && (!op.bone || (c.bone || '').toLowerCase() === String(op.bone).toLowerCase()));
       if (targets.length === 0) throw new Error(`Cube '${op.uuid || targetName}' not found`);
+      // Validate face, rotation, and uv_size BEFORE mutating any cube's box_uv or faces (atomic!)
       const faces = op.face === 'all' ? FACE_NAMES : [op.face];
+      for (const fn of faces) {
+        if (!FACE_NAMES.includes(fn)) throw new Error(`Invalid face '${fn}'`);
+      }
+      let normRot;
+      if (op.rotation !== undefined) {
+        const rot = Number(op.rotation);
+        if (!Number.isFinite(rot) || rot % 90 !== 0) {
+          throw new Error(`uv_rotation must be a multiple of 90 (got ${op.rotation})`);
+        }
+        normRot = ((rot % 360) + 360) % 360;
+      }
+      if (op.uv_size !== undefined && (!Array.isArray(op.uv_size) || op.uv_size.length < 2 || !Number.isFinite(Number(op.uv_size[0])) || !Number.isFinite(Number(op.uv_size[1])))) {
+        throw new Error('uv_size must be a 2-element numeric array');
+      }
       for (const cube of targets) {
         if (cube.box_uv) {
           populatePerFaceFromBoxUV(cube);
@@ -595,16 +673,11 @@ export function applyProjectOp(project, op) {
         }
         if (!cube.faces) cube.faces = createDefaultFaces(getCubeSize(cube, false));
         for (const fn of faces) {
-          if (!FACE_NAMES.includes(fn)) throw new Error(`Invalid face '${fn}'`);
           if (!cube.faces[fn]) cube.faces[fn] = createDefaultFaces(getCubeSize(cube, false))[fn];
           const f = cube.faces[fn];
           if (Array.isArray(op.uv)) f.uv = [Number(op.uv[0]), Number(op.uv[1])];
           if (Array.isArray(op.uv_size)) f.uv_size = [Number(op.uv_size[0]), Number(op.uv_size[1])];
-          if (op.rotation !== undefined) {
-            const rot = Number(op.rotation);
-            if (rot % 90 !== 0) throw new Error(`uv_rotation must be a multiple of 90 (got ${rot})`);
-            f.rotation = ((rot % 360) + 360) % 360;
-          }
+          if (normRot !== undefined) f.rotation = normRot;
           if (op.material_instance !== undefined) f.material_instance = op.material_instance;
           if (op.enabled !== undefined) f.enabled = Boolean(op.enabled);
         }
@@ -706,11 +779,12 @@ export function applyProjectOp(project, op) {
       return { removed: op.slot };
     }
     case 'add_animation': {
-      const rawName = String(op.name || 'animation.model.idle').trim();
-      const animName = rawName.startsWith('animation.') ? rawName : `animation.${project.identifier || 'model'}.${rawName}`;
-      const anim = ensureAnimation(project, animName);
+      const anim = ensureAnimation(project, op.name || 'animation.model.idle');
       if (op.loop !== undefined) anim.loop = op.loop === true ? 'loop' : (op.loop === 'hold_on_last_frame' ? 'hold_on_last_frame' : (op.loop === 'loop' ? 'loop' : 'once'));
-      if (op.length !== undefined) anim.length = Number(op.length);
+      if (op.length !== undefined) {
+        anim.length = Number(op.length);
+        anim.length_explicit = anim.length > 0;
+      }
       if (op.start_delay !== undefined) anim.start_delay = op.start_delay;
       if (op.loop_delay !== undefined) anim.loop_delay = op.loop_delay;
       if (op.anim_time_update !== undefined) anim.anim_time_update = op.anim_time_update;
@@ -721,10 +795,12 @@ export function applyProjectOp(project, op) {
       return anim;
     }
     case 'remove_animation': {
-      const idx = (project.animations || []).findIndex((a) => a.name === op.name);
-      if (idx === -1) throw new Error(`Animation '${op.name}' not found`);
-      project.animations.splice(idx, 1);
-      return { removed: op.name };
+      const rawName = String(op.name || op.animation || '');
+      const fullName = rawName.startsWith('animation.') ? rawName : `animation.${rawName}`;
+      const idx = (project.animations || []).findIndex((a) => a.name === rawName || a.name === fullName);
+      if (idx === -1) throw new Error(`Animation '${rawName}' not found`);
+      const [removedAnim] = project.animations.splice(idx, 1);
+      return { removed: removedAnim.name };
     }
     case 'add_keyframe': {
       const anim = ensureAnimation(project, op.animation || op.name);
@@ -751,8 +827,10 @@ export function applyProjectOp(project, op) {
       return kf;
     }
     case 'remove_keyframe': {
-      const anim = (project.animations || []).find((a) => a.name === (op.animation || op.name));
-      if (!anim) throw new Error(`Animation '${op.animation || op.name}' not found`);
+      const rawName = String(op.animation || op.name || '');
+      const fullName = rawName.startsWith('animation.') ? rawName : `animation.${rawName}`;
+      const anim = (project.animations || []).find((a) => a.name === rawName || a.name === fullName);
+      if (!anim) throw new Error(`Animation '${rawName}' not found`);
       const chArr = anim.bones[op.bone]?.channels?.[op.channel || 'rotation'];
       if (!Array.isArray(chArr)) return { removed: 0 };
       const before = chArr.length;
@@ -781,9 +859,9 @@ export function applyProjectOp(project, op) {
     }
     case 'add_animation_controller': {
       if (!project.animation_controllers) project.animation_controllers = [];
-      const rawName = String(op.name || 'controller.animation.model').trim();
+      const rawName = String(op.name || 'controller.animation.idle').trim();
       const ctrlName = rawName.startsWith('controller.animation.') ? rawName : `controller.animation.${rawName}`;
-      let ctrl = project.animation_controllers.find((c) => c.name === ctrlName);
+      let ctrl = project.animation_controllers.find((c) => c.name === ctrlName || c.name === rawName);
       if (!ctrl) {
         ctrl = { name: ctrlName, initial_state: op.initial_state || 'default', states: [] };
         project.animation_controllers.push(ctrl);
@@ -848,6 +926,16 @@ export function serializeProjectForPath(project, filePath = '', existingJson = n
   if (typeof filePath === 'string' && filePath.toLowerCase().endsWith('.bbmodel')) {
     return compileBBModel(project);
   }
+  if (project.format === 'bedrock_old') {
+    const compiled = compileLegacyBedrockGeometry(project);
+    if (existingJson && isLegacyBedrockGeo(existingJson)) {
+      const merged = structuredClone(existingJson);
+      const geoKey = `geometry.${project.identifier}`;
+      if (compiled[geoKey]) merged[geoKey] = compiled[geoKey];
+      return merged;
+    }
+    return compiled;
+  }
   if (existingJson && Array.isArray(existingJson['minecraft:geometry']) && existingJson['minecraft:geometry'].length > 1) {
     return mergeIntoBedrockFile(existingJson, project);
   }
@@ -855,44 +943,117 @@ export function serializeProjectForPath(project, filePath = '', existingJson = n
 }
 
 /**
- * Produce a complete multi-file Bedrock asset pack map { [relativePath]: string | Buffer }
- * ready to be written into a jailed workspace directory.
+ * Produce a loadable Minecraft Bedrock Resource Pack folder map { [relativePath]: string | Buffer }
+ * ready to be written into a jailed workspace directory. Never mutates caller `project`.
  */
 export function buildBedrockPackArtifacts(project, opts = {}) {
-  const id = String(opts.name || project.identifier || 'model').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const workProj = cloneProject(project);
+  const id = String(opts.name || workProj.identifier || 'model').replace(/[^a-zA-Z0-9._-]/g, '_');
+  const geoId = `geometry.${String(workProj.identifier || id).replace(/^geometry\./, '')}`;
   const artifacts = {};
   const texPng = opts.texturePng
     ? (Buffer.isBuffer(opts.texturePng) ? opts.texturePng : Buffer.from(opts.texturePng))
-    : extractEmbeddedTexturePNG(project);
+    : extractEmbeddedTexturePNG(workProj);
 
   if (texPng) {
-    attachEmbeddedTexturePNG(project, texPng, `${id}.png`);
+    attachEmbeddedTexturePNG(workProj, texPng, `${id}.png`);
   }
 
-  artifacts[`models/${id}.bbmodel`] = JSON.stringify(compileBBModel(project), null, 2) + '\n';
-  artifacts[`models/${id}.geo.json`] = JSON.stringify(compileBedrockGeometry(project), null, 2) + '\n';
+  // Real Bedrock RP manifest.json (format_version 2, type: resources, min_engine_version)
+  const manifest = {
+    format_version: 2,
+    header: {
+      name: opts.packName || `${workProj.name || id} Resource Pack`,
+      description: opts.description || `Generated by bedrock-bb for ${geoId}`,
+      uuid: opts.headerUuid || randomUUID(),
+      version: [1, 0, 0],
+      min_engine_version: [1, 20, 0],
+    },
+    modules: [
+      {
+        type: 'resources',
+        uuid: opts.moduleUuid || randomUUID(),
+        version: [1, 0, 0],
+      },
+    ],
+  };
+  artifacts['manifest.json'] = JSON.stringify(manifest, null, 2) + '\n';
+
+  artifacts[`source/${id}.bbmodel`] = JSON.stringify(compileBBModel(workProj), null, 2) + '\n';
+  artifacts[`models/entity/${id}.geo.json`] = JSON.stringify(compileBedrockGeometry(workProj), null, 2) + '\n';
   if (texPng) {
-    artifacts[`textures/${id}.png`] = texPng;
+    artifacts[`textures/entity/${id}.png`] = texPng;
   }
-  if ((project.animations || []).length > 0) {
-    artifacts[`animations/${id}.animation.json`] = JSON.stringify(compileBedrockAnimations(project.animations), null, 2) + '\n';
-  }
-  if ((project.animation_controllers || []).length > 0) {
-    artifacts[`animation_controllers/${id}.animation_controller.json`] = JSON.stringify(compileAnimationControllers(project.animation_controllers), null, 2) + '\n';
-  }
-  if (opts.includeExports !== false) {
-    artifacts[`exports/${id}.gltf`] = JSON.stringify(exportGLTF(project, { texturePng: texPng }), null, 2) + '\n';
-    if (texPng) {
-      artifacts[`exports/${id}.obj`] = exportOBJ(project, { mtlName: `${id}.mtl` });
-      artifacts[`exports/${id}.mtl`] = generateMTL(`${project.identifier || id}_mat`, `../textures/${id}.png`);
-    } else {
-      artifacts[`exports/${id}.obj`] = exportOBJ(project);
+
+  const animMap = {};
+  let compiledAnims = null;
+  if ((workProj.animations || []).length > 0) {
+    compiledAnims = compileBedrockAnimations(workProj.animations);
+    artifacts[`animations/${id}.animation.json`] = JSON.stringify(compiledAnims, null, 2) + '\n';
+    for (const fullAnimKey of Object.keys(compiledAnims.animations || {})) {
+      const parts = fullAnimKey.split('.');
+      const shortKey = parts[parts.length - 1] || fullAnimKey;
+      animMap[shortKey] = fullAnimKey;
     }
-    artifacts[`exports/${id}.stl`] = exportSTL(project);
+  }
+  if ((workProj.animation_controllers || []).length > 0) {
+    const compiledCtrls = compileAnimationControllers(workProj.animation_controllers);
+    artifacts[`animation_controllers/${id}.animation_controller.json`] = JSON.stringify(compiledCtrls, null, 2) + '\n';
+    for (const fullCtrlKey of Object.keys(compiledCtrls.animation_controllers || {})) {
+      const parts = fullCtrlKey.split('.');
+      const shortKey = `ctrl_${parts[parts.length - 1] || fullCtrlKey}`;
+      animMap[shortKey] = fullCtrlKey;
+    }
+  }
+
+  const rcName = `controller.render.${id}`;
+  artifacts[`render_controllers/${id}.render_controllers.json`] = JSON.stringify({
+    format_version: '1.8.0',
+    render_controllers: {
+      [rcName]: {
+        geometry: 'Geometry.default',
+        materials: [{ '*': 'Material.default' }],
+        textures: ['Texture.default'],
+      },
+    },
+  }, null, 2) + '\n';
+
+  const namespaceId = opts.entityIdentifier || `custom:${id}`;
+  const desc = {
+    identifier: namespaceId,
+    materials: { default: 'entity_alphatest' },
+    textures: { default: `textures/entity/${id}` },
+    geometry: { default: geoId },
+    render_controllers: [rcName],
+  };
+  if (Object.keys(animMap).length > 0) {
+    desc.animations = animMap;
+  }
+  if (workProj.is_attachable) {
+    artifacts[`attachables/${id}.attachable.json`] = JSON.stringify({
+      format_version: '1.10.0',
+      'minecraft:attachable': { description: desc },
+    }, null, 2) + '\n';
+  } else {
+    artifacts[`entity/${id}.entity.json`] = JSON.stringify({
+      format_version: '1.10.0',
+      'minecraft:client_entity': { description: desc },
+    }, null, 2) + '\n';
+  }
+
+  if (opts.includeExports !== false) {
+    artifacts[`exports/${id}.gltf`] = JSON.stringify(exportGLTF(workProj, { texturePng: texPng }), null, 2) + '\n';
+    if (texPng) {
+      artifacts[`exports/${id}.obj`] = exportOBJ(workProj, { mtlName: `${id}.mtl` });
+      artifacts[`exports/${id}.mtl`] = generateMTL(`${workProj.identifier || id}_mat`, `../textures/entity/${id}.png`);
+    } else {
+      artifacts[`exports/${id}.obj`] = exportOBJ(workProj);
+    }
+    artifacts[`exports/${id}.stl`] = exportSTL(workProj);
   }
   if (opts.includeTurnaround !== false) {
     const viewList = Array.isArray(opts.views) && opts.views.length > 0 ? opts.views : ['iso', 'front', 'right', 'back'];
-    const sheet = renderContactSheetPNG(project, {
+    const sheet = renderContactSheetPNG(workProj, {
       cellWidth: Number(opts.cellSize ?? 256),
       cellHeight: Number(opts.cellSize ?? 256),
       frames: viewList.map((v) => ({ view: v })),

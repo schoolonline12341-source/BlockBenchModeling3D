@@ -59,7 +59,8 @@ export function compileAnimationControllers(controllers) {
       if (s.variables && typeof s.variables === 'object' && Object.keys(s.variables).length > 0) obj.variables = structuredClone(s.variables);
       states[s.name] = obj;
     }
-    map[c.name] = {
+    const outCtrlName = c.name && c.name.startsWith('controller.animation.') ? c.name : `controller.animation.${c.name || 'idle'}`;
+    map[outCtrlName] = {
       initial_state: c.initial_state || 'default',
       states,
     };

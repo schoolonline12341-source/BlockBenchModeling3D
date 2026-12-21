@@ -72,6 +72,9 @@ export function parseBBModel(json) {
   if (json.display && typeof json.display === 'object') {
     project.display_transforms = structuredClone(json.display);
   }
+  if (json.animation_variable_placeholders !== undefined && json.animation_variable_placeholders !== null && json.animation_variable_placeholders !== '') {
+    project.variable_placeholders = structuredClone(json.animation_variable_placeholders);
+  }
   if (Array.isArray(json.textures)) {
     project.textures = json.textures
       .filter((t) => t && typeof t === 'object')
@@ -82,14 +85,6 @@ export function parseBBModel(json) {
         height: Number(t.height) || project.texture_height,
         source: typeof t.source === 'string' ? t.source : null,
       }));
-  }
-  if (json.bedrock_animations && typeof json.bedrock_animations === 'object') {
-    project.animations = parseBedrockAnimations(json.bedrock_animations);
-  } else if (json.animations && typeof json.animations === 'object' && !Array.isArray(json.animations) && json.animations.animations) {
-    project.animations = parseBedrockAnimations(json.animations);
-  }
-  if (json.bedrock_animation_controllers && typeof json.bedrock_animation_controllers === 'object') {
-    project.animation_controllers = parseAnimationControllers(json.bedrock_animation_controllers);
   }
 
   // Blockbench v5.0+ stores bone definitions in top-level `groups[]` and puts `{ uuid, children }` stubs in `outliner`.
@@ -118,7 +113,7 @@ export function parseBBModel(json) {
           origin: Array.isArray(merged.origin) ? merged.origin : [0, 0, 0],
           rotation: Array.isArray(merged.rotation) ? merged.rotation : [0, 0, 0],
           binding: merged.bedrock_binding || null,
-          material: merged.bedrock_material || null,
+          material: merged.material || merged.bedrock_material || null,
           inflate: Number(merged.inflate) || 0,
           mirror_uv: Boolean(merged.mirror_uv),
           reset: Boolean(merged.reset),
@@ -130,6 +125,128 @@ export function parseBBModel(json) {
     }
   }
   walkOutliner(json.outliner || [], null);
+
+  // Build UUID -> bone name lookup for Blockbench-native `animations[]`
+  const boneNameByUuid = new Map();
+  for (const b of project.bones) {
+    if (b.uuid) boneNameByUuid.set(b.uuid, b.name);
+  }
+
+  function parseBbDataPointVec(dp, defaultVal = 0) {
+    if (!dp || typeof dp !== 'object') return [defaultVal, defaultVal, defaultVal];
+    const axis = (v) => {
+      if (v === undefined || v === null || v === '') return defaultVal;
+      const n = Number(v);
+      return Number.isFinite(n) && String(v).trim() !== '' ? n : String(v);
+    };
+    return [axis(dp.x), axis(dp.y), axis(dp.z)];
+  }
+
+  if (Array.isArray(json.animations)) {
+    project.animations = json.animations
+      .filter((a) => a && typeof a === 'object')
+      .map((a) => {
+        const loop = a.loop === 'loop' || a.loop === true
+          ? 'loop'
+          : (a.loop === 'hold_on_last_frame' || a.loop === 'hold' ? 'hold_on_last_frame' : 'once');
+        const length = Number(a.length) || 0;
+        const anim = {
+          name: a.name || 'animation.model.anim',
+          loop,
+          length,
+          length_explicit: length > 0,
+          override: Boolean(a.override),
+          anim_time_update: a.anim_time_update || null,
+          blend_weight: a.blend_weight || null,
+          start_delay: a.start_delay || null,
+          loop_delay: a.loop_delay || null,
+          bones: {},
+          sound_effects: {},
+          particle_effects: {},
+          timeline: {},
+        };
+        for (const [animKey, animator] of Object.entries(a.animators || {})) {
+          if (!animator || typeof animator !== 'object') continue;
+          const kfs = Array.isArray(animator.keyframes) ? animator.keyframes : [];
+          if (animator.type === 'effect' || animKey === 'effects') {
+            for (const kf of kfs) {
+              const tk = String(Number(kf.time) || 0);
+              const dp = Array.isArray(kf.data_points) && kf.data_points[0] ? kf.data_points[0] : {};
+              if (kf.channel === 'sound') {
+                if (!anim.sound_effects[tk]) anim.sound_effects[tk] = [];
+                anim.sound_effects[tk].push({ effect: dp.effect || '' });
+              } else if (kf.channel === 'particle') {
+                if (!anim.particle_effects[tk]) anim.particle_effects[tk] = [];
+                const pe = { effect: dp.effect || '' };
+                if (dp.locator) pe.locator = dp.locator;
+                if (dp.script) pe.pre_effect_script = dp.script;
+                anim.particle_effects[tk].push(pe);
+              } else if (kf.channel === 'timeline') {
+                if (!anim.timeline[tk]) anim.timeline[tk] = [];
+                anim.timeline[tk].push(String(dp.script || dp.effect || ''));
+              }
+            }
+            continue;
+          }
+          const boneName = boneNameByUuid.get(animKey) || animator.name || animKey;
+          const boneEntry = {
+            rotation_global: Boolean(animator.rotation_global),
+            channels: {},
+          };
+          for (const kf of kfs) {
+            const ch = kf.channel;
+            if (!['rotation', 'position', 'scale'].includes(ch)) continue;
+            if (!boneEntry.channels[ch]) boneEntry.channels[ch] = [];
+            const defVal = ch === 'scale' ? 1 : 0;
+            const dps = Array.isArray(kf.data_points) ? kf.data_points : [];
+            const pre = parseBbDataPointVec(dps[0], defVal);
+            const post = dps.length > 1 ? parseBbDataPointVec(dps[1], defVal) : [...pre];
+            boneEntry.channels[ch].push({
+              time: Number(kf.time) || 0,
+              pre,
+              post,
+              interpolation: kf.interpolation || 'linear',
+            });
+          }
+          for (const ch of Object.keys(boneEntry.channels)) {
+            boneEntry.channels[ch].sort((x, y) => x.time - y.time);
+          }
+          if (Object.keys(boneEntry.channels).length > 0 || boneEntry.rotation_global) {
+            anim.bones[boneName] = boneEntry;
+          }
+        }
+        return anim;
+      });
+  } else if (json.bedrock_animations && typeof json.bedrock_animations === 'object') {
+    project.animations = parseBedrockAnimations(json.bedrock_animations);
+  } else if (json.animations && typeof json.animations === 'object' && !Array.isArray(json.animations) && json.animations.animations) {
+    project.animations = parseBedrockAnimations(json.animations);
+  }
+
+  if (Array.isArray(json.animation_controllers)) {
+    project.animation_controllers = json.animation_controllers
+      .filter((c) => c && typeof c === 'object')
+      .map((c) => ({
+        name: c.name || 'controller.animation.idle',
+        initial_state: c.initial_state || (Array.isArray(c.states) && c.states[0]?.name) || 'default',
+        states: Array.isArray(c.states)
+          ? c.states.map((s) => ({
+              name: s.name || 'default',
+              animations: Array.isArray(s.animations) ? structuredClone(s.animations) : [],
+              transitions: Array.isArray(s.transitions) ? structuredClone(s.transitions) : [],
+              on_entry: Array.isArray(s.on_entry) ? structuredClone(s.on_entry) : [],
+              on_exit: Array.isArray(s.on_exit) ? structuredClone(s.on_exit) : [],
+              sound_effects: Array.isArray(s.sound_effects) ? structuredClone(s.sound_effects) : [],
+              particle_effects: Array.isArray(s.particle_effects) ? structuredClone(s.particle_effects) : [],
+              blend_transition: typeof s.blend_transition === 'number' ? s.blend_transition : null,
+              blend_via_shortest_path: typeof s.blend_via_shortest_path === 'boolean' ? s.blend_via_shortest_path : null,
+              variables: s.variables && typeof s.variables === 'object' ? structuredClone(s.variables) : null,
+            }))
+          : [],
+      }));
+  } else if (json.bedrock_animation_controllers && typeof json.bedrock_animation_controllers === 'object') {
+    project.animation_controllers = parseAnimationControllers(json.bedrock_animation_controllers);
+  }
 
   for (const el of rawElements) {
     const boneName = assignedBone.get(el.uuid) || null;
@@ -323,6 +440,7 @@ export function compileBBModel(project) {
       origin: b.origin,
       rotation: b.rotation,
       bedrock_binding: b.binding || undefined,
+      material: b.material || undefined,
       bedrock_material: b.material || undefined,
       inflate: b.inflate || undefined,
       mirror_uv: b.mirror_uv || undefined,
@@ -337,6 +455,108 @@ export function compileBBModel(project) {
     rootOutliner.push(buildBoneNode(rootBone));
   }
 
+  const boneUuidByName = new Map();
+  for (const b of project.bones) {
+    boneUuidByName.set(b.name.toLowerCase(), b.uuid);
+  }
+
+  const bbAnimations = (project.animations || []).length > 0
+    ? project.animations.map((anim) => {
+        const animators = {};
+        for (const [bName, bData] of Object.entries(anim.bones || {})) {
+          const bUuid = boneUuidByName.get(bName.toLowerCase()) || randomUUID();
+          const keyframes = [];
+          for (const ch of ['rotation', 'position', 'scale']) {
+            for (const kf of bData.channels?.[ch] || []) {
+              const pre = Array.isArray(kf.pre) ? kf.pre : [0, 0, 0];
+              const post = Array.isArray(kf.post) ? kf.post : pre;
+              const same = JSON.stringify(pre) === JSON.stringify(post);
+              const dataPoints = same
+                ? [{ x: pre[0], y: pre[1], z: pre[2] }]
+                : [{ x: pre[0], y: pre[1], z: pre[2] }, { x: post[0], y: post[1], z: post[2] }];
+              keyframes.push({
+                channel: ch,
+                data_points: dataPoints,
+                uuid: randomUUID(),
+                time: Number(kf.time) || 0,
+                color: -1,
+                interpolation: kf.interpolation || 'linear',
+              });
+            }
+          }
+          animators[bUuid] = {
+            name: bName,
+            type: 'bone',
+            rotation_global: bData.rotation_global || undefined,
+            keyframes,
+          };
+        }
+        const effectKfs = [];
+        for (const [tk, list] of Object.entries(anim.sound_effects || {})) {
+          for (const item of Array.isArray(list) ? list : [list]) {
+            effectKfs.push({
+              channel: 'sound',
+              data_points: [{ effect: item?.effect || item?.sound || '' }],
+              uuid: randomUUID(),
+              time: Number(tk) || 0,
+              color: -1,
+              interpolation: 'linear',
+            });
+          }
+        }
+        for (const [tk, list] of Object.entries(anim.particle_effects || {})) {
+          for (const item of Array.isArray(list) ? list : [list]) {
+            effectKfs.push({
+              channel: 'particle',
+              data_points: [{ effect: item?.effect || '', locator: item?.locator || '', script: item?.pre_effect_script || '' }],
+              uuid: randomUUID(),
+              time: Number(tk) || 0,
+              color: -1,
+              interpolation: 'linear',
+            });
+          }
+        }
+        for (const [tk, list] of Object.entries(anim.timeline || {})) {
+          for (const item of Array.isArray(list) ? list : [list]) {
+            effectKfs.push({
+              channel: 'timeline',
+              data_points: [{ script: String(item || '') }],
+              uuid: randomUUID(),
+              time: Number(tk) || 0,
+              color: -1,
+              interpolation: 'linear',
+            });
+          }
+        }
+        if (effectKfs.length > 0) {
+          animators.effects = { name: 'Effects', type: 'effect', keyframes: effectKfs };
+        }
+        return {
+          uuid: randomUUID(),
+          name: anim.name && anim.name.startsWith('animation.') ? anim.name : `animation.${anim.name || 'model.anim'}`,
+          loop: anim.loop === 'hold_on_last_frame' ? 'hold' : (anim.loop === 'once' ? 'once' : 'loop'),
+          override: Boolean(anim.override),
+          length: Number(anim.length) || 0,
+          snapping: 24,
+          selected: false,
+          anim_time_update: anim.anim_time_update || '',
+          blend_weight: anim.blend_weight || '',
+          start_delay: anim.start_delay || '',
+          loop_delay: anim.loop_delay || '',
+          animators,
+        };
+      })
+    : undefined;
+
+  const bbControllers = (project.animation_controllers || []).length > 0
+    ? project.animation_controllers.map((c) => ({
+        uuid: randomUUID(),
+        name: c.name && c.name.startsWith('controller.animation.') ? c.name : `controller.animation.${c.name || 'idle'}`,
+        initial_state: c.initial_state || 'default',
+        states: structuredClone(c.states || []),
+      }))
+    : undefined;
+
   return {
     meta: {
       format_version: '4.10',
@@ -347,6 +567,7 @@ export function compileBBModel(project) {
     name: project.name || project.identifier,
     model_identifier: project.identifier,
     visible_box: project.visible_box,
+    animation_variable_placeholders: project.variable_placeholders !== undefined ? structuredClone(project.variable_placeholders) : undefined,
     resolution: {
       width: project.texture_width,
       height: project.texture_height,
@@ -363,7 +584,7 @@ export function compileBBModel(project) {
       mode: 'bitmap',
     })),
     display: Object.keys(project.display_transforms || {}).length > 0 ? structuredClone(project.display_transforms) : undefined,
-    bedrock_animations: (project.animations || []).length > 0 ? compileBedrockAnimations(project.animations) : undefined,
-    bedrock_animation_controllers: (project.animation_controllers || []).length > 0 ? compileAnimationControllers(project.animation_controllers) : undefined,
+    animations: bbAnimations,
+    animation_controllers: bbControllers,
   };
 }

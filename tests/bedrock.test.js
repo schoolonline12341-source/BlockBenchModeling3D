@@ -8,12 +8,16 @@ import { join, resolve } from 'node:path';
 
 import { parseBedrockGeometry, compileBedrockGeometry, mergeIntoBedrockFile, listGeometries } from '../src/core/codecs/bedrock.js';
 import { parseLegacyBedrockGeometry, compileLegacyBedrockGeometry } from '../src/core/codecs/bedrock-old.js';
-import { parseBedrockAnimations, compileBedrockAnimations, sampleAnimationPose } from '../src/core/codecs/animation.js';
+import { parseBedrockAnimations, compileBedrockAnimations, bezierEasedT, resolveAnimationByName, sampleAnimationPose, sampleAnimationStack } from '../src/core/codecs/animation.js';
+import { buildPreviewEnv } from '../src/core/preview-env.js';
+import { computeBoneWorldMatrices, m4TransformDir } from '../src/core/math.js';
+import { createProject } from '../src/core/model.js';
+import { isRustAcceleratorAvailable, runRustAccelSafe } from '../src/core/rust-bridge.js';
 import { parseAnimationControllers, compileAnimationControllers } from '../src/core/codecs/animation-controller.js';
 import { parseVoxelShape, compileVoxelShape } from '../src/core/codecs/voxel-shape.js';
 import { parseBBModel, compileBBModel, attachEmbeddedTexturePNG, extractEmbeddedTexturePNG } from '../src/core/codecs/bbmodel.js';
 import { exportOBJ, exportSTL, exportGLTF, generateMTL, triangulateProject } from '../src/core/codecs/exporters.js';
-import { evalMolang, validateMolang, invertMolang } from '../src/core/molang.js';
+import { evalMolang, evalMolangScript, validateMolang, invertMolang } from '../src/core/molang.js';
 import { computeBoxUVRects, packUVAtlas, generateTemplateTexture, findBoxUVOverlaps } from '../src/core/uv.js';
 import { decodePNG, encodePNG } from '../src/core/png.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../src/core/renderer.js';
@@ -722,7 +726,7 @@ test('Workspace-storage AI agent round-trip via MCP (23 tools) and HTTP API pres
       },
       // Workspace CRUD + jail test
       { jsonrpc: '2.0', id: 10, method: 'tools/call', params: { name: 'bedrock_list_files', arguments: {} } },
-      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'bedrock_read_file', arguments: { path: 'packs/lantern_golem/textures/lantern_golem.png' } } },
+      { jsonrpc: '2.0', id: 11, method: 'tools/call', params: { name: 'bedrock_read_file', arguments: { path: 'packs/lantern_golem/textures/entity/lantern_golem.png' } } },
       { jsonrpc: '2.0', id: 12, method: 'tools/call', params: { name: 'bedrock_write_file', arguments: { path: 'notes/custom.mtl', text: '# custom\n' } } },
       { jsonrpc: '2.0', id: 13, method: 'tools/call', params: { name: 'bedrock_delete_file', arguments: { path: 'notes/custom.mtl' } } },
       { jsonrpc: '2.0', id: 14, method: 'tools/call', params: { name: 'bedrock_read_file', arguments: { path: '../outside.json' } } },
@@ -774,7 +778,7 @@ test('Workspace-storage AI agent round-trip via MCP (23 tools) and HTTP API pres
       r.end();
     });
     try {
-      const pngRead = await req('/api/files/read?path=packs/lantern_golem/textures/lantern_golem.png');
+      const pngRead = await req('/api/files/read?path=packs/lantern_golem/textures/entity/lantern_golem.png');
       assert.equal(pngRead.status, 200);
       const pngB64 = JSON.parse(pngRead.body.toString('utf8')).base64;
 
@@ -1158,10 +1162,10 @@ test('v1.4: F10/F11/F12/F13/F16/F17 legacy bind_pose_rotation, reparent, mirror 
   // F10: update_bone rename cascades to animations + inflate cascades; remove_bone(cascade:false) reparents
   const p = createPresetProject('humanoid', 'rig_ops');
   applyProjectOp(p, { type: 'add_animation', name: 'walk', length: 1 }); // F16: auto-prefix
-  assert.equal(p.animations[0].name, 'animation.rig_ops.walk');
+  assert.equal(p.animations[0].name, 'animation.walk');
   applyProjectOp(p, { type: 'add_animation_controller', name: 'move' });
   assert.equal(p.animation_controllers[0].name, 'controller.animation.move');
-  applyProjectOp(p, { type: 'add_keyframe', animation: 'animation.rig_ops.walk', bone: 'head', channel: 'rotation', time: 0, value: [5, 0, 0] });
+  applyProjectOp(p, { type: 'add_keyframe', animation: 'animation.walk', bone: 'head', channel: 'rotation', time: 0, value: [5, 0, 0] });
   applyProjectOp(p, { type: 'update_bone', name: 'head', new_name: 'skull', inflate: 0.5 });
   assert.ok(p.animations[0].bones.skull);
   assert.equal(p.cubes.find((c) => c.bone === 'skull').inflate, 0.5);
@@ -1183,20 +1187,20 @@ test('v1.4: F10/F11/F12/F13/F16/F17 legacy bind_pose_rotation, reparent, mirror 
   assert.deepEqual(mCube.faces.west.uv, [origEastUv[0] + origEastSize[0], origEastUv[1]]);
   assert.deepEqual(mCube.faces.west.uv_size, [-origEastSize[0], origEastSize[1]]);
 
-  // F13: texture_meshes emit double-sided quads in triangulation
+  // F13: untextured texture_meshes emit solid 1-texel fallback slab (12 triangles)
   const trisBefore = triangulateProject({ ...p, texture_meshes: [] }).length;
   const trisAfter = triangulateProject(p).length;
-  assert.equal(trisAfter - trisBefore, p.texture_meshes.length * 4);
+  assert.equal(trisAfter - trisBefore, p.texture_meshes.length * 12);
 
-  // F17: same locator name on different bones is allowed; _null_ collision & orphan refs warn
+  // F17: same locator name on different bones is allowed; unified _null_ duplicate_locator & orphan errors
   p.locators.push({ uuid: 'l1', name: 'socket', bone: 'body', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
   p.locators.push({ uuid: 'l2', name: 'socket', bone: 'skull', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
   p.locators.push({ uuid: 'l3', name: '_null_rightAnchor', bone: 'rightArm', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
   p.null_objects.push({ uuid: 'n1', name: 'ghost', bone: 'missing_bone', position: [0, 0, 0], export: true });
   const vr = validateProject(p);
   assert.ok(!vr.issues.some((i) => i.check === 'duplicate_locator' && String(i.target).includes('socket')));
-  assert.ok(vr.issues.some((i) => i.check === 'null_locator_collision'));
-  assert.ok(vr.issues.some((i) => i.check === 'orphan_null_object'));
+  assert.ok(vr.issues.some((i) => i.check === 'duplicate_locator' && i.target === '_null_rightAnchor'));
+  assert.ok(vr.issues.some((i) => i.check === 'orphan_null_object' && i.severity === 'error'));
 });
 
 test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword binding, strict anim_name error, honest engine field', () => {
@@ -1208,14 +1212,16 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
   const saved = serializeProjectForPath(pA, 'multi.geo.json', multi);
   assert.equal(listGeometries(saved).length, 2);
 
-  // F7: rotated 90° per-face UV packs swapped footprint without clipping
+  // F7: pure-translation per-face UV pack preserves signed uv_size and rotation intact
   const rotBox = createPresetProject('empty', 'rot_uv');
   applyProjectOp(rotBox, { type: 'add_cube', name: 'bar', bone: 'root', from: [0, 0, 0], to: [2, 8, 2], box_uv: false });
   applyProjectOp(rotBox, { type: 'set_face_uv', cube: 'bar', face: 'north', uv: [0, 0], uv_size: [2, 8], rotation: 90 });
   const packRes = packUVAtlas(rotBox, { mode: 'per_face', padding: 1 });
   assert.ok(packRes.texture_width >= 8);
   const nf = rotBox.cubes[0].faces.north;
-  assert.deepEqual(nf.uv_size, [8, 2]);
+  assert.deepEqual(nf.uv_size, [2, 8]);
+  assert.equal(nf.rotation, 90);
+  assert.ok(packRes.warnings.length >= 1, 'untextured pack should emit warning');
 
   // F20: sword preset has item binding
   const sword = createPresetProject('sword', 'iron_sword');
@@ -1224,7 +1230,7 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
   // F20 + F22 CLI smoke: strict --anim-name fails clearly; `engine` reports node honestly
   const eng = JSON.parse(execFileSync(process.execPath, [CLI, 'engine'], { encoding: 'utf8' }));
   assert.equal(eng.engine, 'node');
-  assert.equal(eng.version, '1.4.0');
+  assert.equal(eng.version, '1.5.0');
   assert.equal(eng.rust_accelerator_active, false);
   const tmpOut = join(tmpdir(), `bb-bad-anim-${Date.now()}.png`);
   assert.throws(() => {
@@ -1236,5 +1242,308 @@ test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword bi
       '-o', tmpOut,
     ], { stdio: 'pipe' });
   });
+});
+
+test('v1.5: F3/F4/F5/F6/F8/F10/F11/F12/F13/F14/F15/F16/F17/F18/F19/F20/F21/F22/I1/I2 full audit verification', () => {
+  // F3: BOM-prefixed JSONC
+  assert.deepEqual(parseJSONWithComments('\uFEFF{ // comment\n  "a": 1,\n}'), { a: 1 });
+
+  // F4: float suffix, arrow operator, per-bone `this` accumulator, per-channel error tolerance, catmullrom Molang warning
+  assert.equal(evalMolang('180.0f / 2.0F'), 90);
+  assert.equal(evalMolang('c.owning_entity->v.missing'), 0);
+  assert.equal(evalMolang('c.owning_entity->v.flag', { context: { owning_entity: { flag: 7 } } }), 7);
+  const badAnimProj = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.test.safe': {
+        bones: {
+          arm: {
+            rotation: ['unknown_fn(1)', 10, 20],
+            position: [0, 5, 0],
+          },
+        },
+      },
+    },
+  });
+  const safeSample = sampleAnimationPose(badAnimProj[0], 0, {});
+  assert.ok(safeSample.warnings.length >= 1);
+  assert.deepEqual(safeSample.pose.arm.position, [0, 5, 0]);
+  const cmMolang = createPresetProject('empty', 'cm_warn');
+  applyProjectOp(cmMolang, { type: 'add_keyframe', animation: 'walk', bone: 'root', channel: 'rotation', time: 0, value: ['math.sin(q.anim_time)', 0, 0], interpolation: 'catmullrom' });
+  applyProjectOp(cmMolang, { type: 'add_keyframe', animation: 'walk', bone: 'root', channel: 'rotation', time: 1, value: [0, 0, 0], interpolation: 'catmullrom' });
+  applyProjectOp(cmMolang, { type: 'add_keyframe', animation: 'walk', bone: 'root', channel: 'rotation', time: 2, value: [10, 0, 0], interpolation: 'catmullrom' });
+  assert.ok(validateProject(cmMolang).issues.some((i) => i.check === 'catmullrom_keyframes' && i.message.includes('Molang')));
+
+  // F5: Blockbench v5 `.bbmodel` animations[] + animation_controllers[] + material + variable_placeholders
+  const bbSrc = createPresetProject('crate', 'bb_anim_rt');
+  bbSrc.bones[0].material = 'alpha_test';
+  bbSrc.variable_placeholders = 'v.preview_speed = 1.0;';
+  applyProjectOp(bbSrc, { type: 'add_animation', name: 'spin', loop: 'loop', length: 2 });
+  applyProjectOp(bbSrc, { type: 'add_keyframe', animation: 'spin', bone: 'root', channel: 'rotation', time: 0, value: [0, 0, 0] });
+  applyProjectOp(bbSrc, { type: 'add_keyframe', animation: 'spin', bone: 'root', channel: 'rotation', time: 2, value: [0, 360, 0] });
+  applyProjectOp(bbSrc, { type: 'add_effect_keyframe', animation: 'spin', effect_type: 'sound', time: 1, effect: 'step.wood' });
+  applyProjectOp(bbSrc, { type: 'add_animation_controller', name: 'main', initial_state: 'idle' });
+  applyProjectOp(bbSrc, { type: 'add_controller_state', controller: 'controller.animation.main', state: 'idle', animations: ['spin'] });
+  const bbJson = compileBBModel(bbSrc);
+  assert.ok(Array.isArray(bbJson.animations), 'bbmodel must emit Blockbench-native animations[] array');
+  assert.ok(Array.isArray(bbJson.animation_controllers), 'bbmodel must emit animation_controllers[] array');
+  assert.equal(bbJson.outliner[0].material, 'alpha_test');
+  const bbParsed = parseBBModel(bbJson);
+  assert.equal(bbParsed.bones[0].material, 'alpha_test');
+  assert.equal(bbParsed.variable_placeholders, 'v.preview_speed = 1.0;');
+  assert.equal(bbParsed.animations[0].name, 'animation.spin');
+  assert.equal(bbParsed.animations[0].bones.root.channels.rotation.length, 2);
+  assert.equal(bbParsed.animation_controllers[0].name, 'controller.animation.main');
+
+  // F6 + F10d: legacy multi-geo listGeometries, `_null_` round-trip, serializeProjectForPath honors bedrock_old
+  const legacyMulti = {
+    format_version: '1.8.0',
+    'geometry.one': {
+      texturewidth: 64,
+      textureheight: 32,
+      bones: [{ name: 'root', pivot: [0, 0, 0], locators: { _null_grip: [1, 2, 3], tip: [0, 4, 0] } }],
+    },
+    'geometry.two': { texturewidth: 32, textureheight: 32, bones: [{ name: 'b', pivot: [0, 0, 0] }] },
+  };
+  assert.equal(listGeometries(legacyMulti).length, 2);
+  const legProj = parseLegacyBedrockGeometry(legacyMulti, { index: 0 });
+  assert.equal(legProj.null_objects.length, 1);
+  assert.equal(legProj.null_objects[0].name, 'grip');
+  assert.equal(legProj.locators.length, 1);
+  const legSaved = serializeProjectForPath(legProj, 'legacy.geo.json', legacyMulti);
+  assert.ok(legSaved['geometry.one'] && legSaved['geometry.two']);
+  assert.deepEqual(legSaved['geometry.one'].bones[0].locators._null_grip, [1, 2, 3]);
+  const legMerged = mergeIntoBedrockFile(legacyMulti, legProj);
+  assert.ok(legMerged['geometry.one'] && legMerged['geometry.two'], 'mergeIntoBedrockFile must preserve legacy siblings');
+
+  // F8: buildBedrockPackArtifacts produces real Bedrock RP without mutating caller
+  const rpSrc = createPresetProject('crate', 'rp_crate');
+  applyProjectOp(rpSrc, { type: 'add_animation', name: 'bob', length: 1 });
+  const origTexCount = rpSrc.textures.length;
+  const fakePng = encodePNG(16, 16, new Uint8Array(16 * 16 * 4).fill(255));
+  const rp = buildBedrockPackArtifacts(rpSrc, { texturePng: fakePng, includeExports: true, includeTurnaround: false });
+  assert.equal(rpSrc.textures.length, origTexCount, 'caller project must not be mutated');
+  const manifest = JSON.parse(rp['manifest.json']);
+  assert.equal(manifest.format_version, 2);
+  assert.equal(manifest.modules[0].type, 'resources');
+  assert.ok(Array.isArray(manifest.header.min_engine_version));
+  assert.ok(rp['models/entity/rp_crate.geo.json']);
+  assert.ok(rp['textures/entity/rp_crate.png']);
+  assert.ok(rp['source/rp_crate.bbmodel']);
+  assert.ok(rp['render_controllers/rp_crate.render_controllers.json']);
+  const entityJson = JSON.parse(rp['entity/rp_crate.entity.json']);
+  assert.equal(entityJson['minecraft:client_entity'].description.animations.bob, 'animation.bob');
+  assert.ok(rp['exports/rp_crate.mtl'].includes('../textures/entity/rp_crate.png'));
+
+  // F10/F11/F12: case-insensitive bone ops, inflate inherit, remove_bone drops dead anim tracks + reparent validation,
+  // mirrorPerFaceUVs rotation reflection + texture_meshes scale[0], atomic set_face_uv
+  const opProj = createPresetProject('empty', 'ops_ci');
+  applyProjectOp(opProj, { type: 'add_bone', name: 'leftArm', parent: 'root', origin: [4, 12, 0], inflate: 0.5 });
+  const armCube = applyProjectOp(opProj, { type: 'add_cube', name: 'arm_c', bone: 'leftArm', from: [2, 6, -2], to: [6, 12, 2], box_uv: false });
+  assert.equal(armCube.inflate, 0.5);
+  applyProjectOp(opProj, { type: 'set_face_uv', cube: 'arm_c', face: 'north', uv: [0, 0], uv_size: [4, 6], rotation: 90 });
+  applyProjectOp(opProj, { type: 'add_texture_mesh', name: 'blade_L', bone: 'leftArm', texture_name: 'blade', origin: [4, 10, 0], scale: [1, 1, 1] });
+  applyProjectOp(opProj, { type: 'mirror_bone', bone: 'LEFTARM', new_name: 'rightArm' });
+  const mirroredCube = opProj.cubes.find((c) => c.bone === 'rightArm');
+  assert.equal(mirroredCube.faces.north.rotation, 270);
+  const mirroredTm = opProj.texture_meshes.find((t) => t.bone === 'rightArm');
+  assert.equal(mirroredTm.scale[0], -1);
+  // Atomic set_face_uv: invalid rotation must NOT flip box_uv to false
+  const boxC = applyProjectOp(opProj, { type: 'add_cube', name: 'box_atom', bone: 'root', from: [0, 0, 0], to: [4, 4, 4], box_uv: true });
+  assert.throws(() => applyProjectOp(opProj, { type: 'set_face_uv', cube: 'box_atom', face: 'north', rotation: 45 }));
+  assert.equal(boxC.box_uv, true);
+  // remove_bone drops dead animation tracks & validates reparent_to
+  applyProjectOp(opProj, { type: 'add_keyframe', animation: 'wave', bone: 'rightArm', channel: 'rotation', time: 0, value: [0, 0, 10] });
+  assert.throws(() => applyProjectOp(opProj, { type: 'remove_bone', name: 'rightArm', cascade: false, reparent_to: 'no_such_bone' }));
+  applyProjectOp(opProj, { type: 'remove_bone', name: 'RIGHTARM', cascade: true });
+  assert.equal(opProj.animations[0].bones.rightArm, undefined);
+
+  // F13: texel-extruded texture_meshes + fallback 12-tri slab + negative-scale winding flip
+  const tmProj = createProject({ identifier: 'spear_test', texture_width: 4, texture_height: 4 });
+  tmProj.bones.push({ uuid: 'b1', name: 'hand', parent: null, origin: [0, 0, 0], rotation: [0, 0, 0], binding: null, material: null, inflate: 0, mirror_uv: false, reset: false, export: true });
+  applyProjectOp(tmProj, { type: 'add_texture_mesh', name: 'tip', bone: 'hand', texture_name: 'default', origin: [0, 0, 0], scale: [1, 1, 1] });
+  const fallbackTris = triangulateProject(tmProj);
+  assert.equal(fallbackTris.length, 12);
+  const px2 = new Uint8Array(4 * 4 * 4);
+  px2[(1 * 4 + 1) * 4 + 3] = 255; // single opaque texel -> 6 faces = 12 triangles with inset side UVs
+  const extTris = triangulateProject(tmProj, { texture: { width: 4, height: 4, rgba: px2 } });
+  assert.equal(extTris.length, 12);
+  assert.ok(extTris.some((t) => Math.abs(t.uvs[0][0] - (1.15 / 4)) < 1e-6), 'side quad UVs must be inset to 0.15..0.85');
+  tmProj.texture_meshes[0].scale = [-1, 1, 1];
+  const flippedTris = triangulateProject(tmProj, { texture: { width: 4, height: 4, rgba: px2 } });
+  assert.equal(flippedTris.length, 12);
+  assert.equal(flippedTris[0].normal[2], -extTris[0].normal[2]);
+
+  // F14: length_explicit + event time + rotation_global in computeBoneWorldMatrices
+  const implicitAnims = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.test.walk': {
+        loop: true,
+        bones: { leg: { rotation: { '0': [0, 0, 0], '2': [40, 0, 0] } } },
+        sound_effects: { '2.5': { effect: 'step' } },
+      },
+    },
+  });
+  assert.equal(implicitAnims[0].length_explicit, false);
+  assert.equal(implicitAnims[0].length, 2.5);
+  assert.equal(compileBedrockAnimations(implicitAnims).animations['animation.test.walk'].animation_length, undefined);
+  const rgProj = createProject({ identifier: 'rg' });
+  applyProjectOp(rgProj, { type: 'add_bone', name: 'body', origin: [0, 0, 0], rotation: [0, 0, 90] });
+  applyProjectOp(rgProj, { type: 'add_bone', name: 'head', parent: 'body', origin: [0, 10, 0] });
+  const mats = computeBoneWorldMatrices(rgProj, { head: { rotation: [0, 90, 0], rotation_global: true } });
+  const headY = m4TransformDir(mats.get('head'), [0, 1, 0]);
+  assert.ok(Math.abs(headY[1] - 1) < 1e-5, 'rotation_global should keep entity Y upright');
+
+  // F15: bezier easing in preview + baking to linear on compile + invalid_interpolation warning
+  const bezProj = createPresetProject('empty', 'bez_test');
+  applyProjectOp(bezProj, { type: 'add_keyframe', animation: 'animation.bez', bone: 'root', channel: 'rotation', time: 0, value: [0, 0, 0], interpolation: 'linear' });
+  applyProjectOp(bezProj, { type: 'add_keyframe', animation: 'animation.bez', bone: 'root', channel: 'rotation', time: 1, value: [90, 0, 0], interpolation: 'bezier' });
+  const compiledBez = compileBedrockAnimations(bezProj.animations).animations['animation.bez'].bones.root.rotation;
+  for (const val of Object.values(compiledBez)) {
+    assert.ok(Array.isArray(val) || val.lerp_mode !== 'bezier', 'must never emit lerp_mode: bezier');
+  }
+  const bezAt02 = sampleAnimationPose(bezProj.animations[0], 0.2, {}).pose.root.rotation[0];
+  assert.ok(Math.abs(bezAt02 - 90 * bezierEasedT(0.2)) < 0.5);
+  applyProjectOp(bezProj, { type: 'add_keyframe', animation: 'animation.bez', bone: 'root', channel: 'position', time: 0, value: [0, 0, 0], interpolation: 'bogus_mode' });
+  assert.ok(validateProject(bezProj).issues.some((i) => i.check === 'invalid_interpolation'));
+
+  // F16: auto-prefix animations & controllers + prefix-tolerant removal
+  const prefProj = createPresetProject('empty', 'pref');
+  applyProjectOp(prefProj, { type: 'add_animation', name: 'walk' });
+  assert.equal(prefProj.animations[0].name, 'animation.walk');
+  applyProjectOp(prefProj, { type: 'add_keyframe', animation: 'walk', bone: 'root', channel: 'rotation', time: 0.5, value: [10, 0, 0] });
+  assert.equal(prefProj.animations.length, 1);
+  assert.equal(applyProjectOp(prefProj, { type: 'remove_animation', name: 'walk' }).removed, 'animation.walk');
+  applyProjectOp(prefProj, { type: 'add_animation_controller', name: 'idle' });
+  assert.ok(compileAnimationControllers(prefProj.animation_controllers).animation_controllers['controller.animation.idle']);
+
+  // F17: orphan severity:'error' + unified `_null_` duplicate_locator per bone
+  const v17 = createPresetProject('empty', 'v17');
+  applyProjectOp(v17, { type: 'add_bone', name: 'leftArm' });
+  applyProjectOp(v17, { type: 'add_bone', name: 'rightArm' });
+  applyProjectOp(v17, { type: 'add_locator', name: 'tip', bone: 'leftArm', position: [0, 0, 0] });
+  applyProjectOp(v17, { type: 'add_locator', name: 'tip', bone: 'rightArm', position: [0, 0, 0] });
+  applyProjectOp(v17, { type: 'add_locator', name: '_null_item', bone: 'leftArm', position: [1, 0, 0] });
+  applyProjectOp(v17, { type: 'add_null', name: 'item', bone: 'leftArm', position: [2, 0, 0] });
+  applyProjectOp(v17, { type: 'add_locator', name: 'ghost_loc', bone: 'missing_bone', position: [0, 0, 0] });
+  const r17 = validateProject(v17);
+  assert.ok(r17.issues.some((i) => i.check === 'orphan_locator' && i.severity === 'error'));
+  assert.ok(r17.issues.some((i) => i.check === 'duplicate_locator' && i.target === '_null_item'));
+  assert.ok(!r17.issues.some((i) => i.check === 'duplicate_locator' && i.target === 'tip'));
+
+  // F18: shapes.js curved builders default to per-face UVs with 0 fractional box_uv warnings
+  const shProj = createProject({ format: 'bedrock', texture_width: 64, texture_height: 64 });
+  const cyl = applyShapeBuilder(shProj, { shape: 'cylinder', name: 'wheel', radius: 4, height: 3, segments: 8 });
+  assert.ok(cyl.every((c) => c.box_uv === false));
+  assert.equal(validateProject(shProj).issues.filter((i) => i.check === 'box_uv').length, 0);
+  const gridInt = applyShapeBuilder(shProj, { shape: 'extrude_grid', name: 'px', rows: ['##'], cell_size: 1, thickness: 1 });
+  assert.ok(gridInt.every((c) => c.box_uv === true));
+  const gridFrac = applyShapeBuilder(shProj, { shape: 'extrude_grid', name: 'pxf', rows: ['##'], cell_size: 0.5, thickness: 1 });
+  assert.ok(gridFrac.every((c) => c.box_uv === false));
+
+  // F19: entity_format_scope advisory warnings/info
+  const entScope = createPresetProject('empty', 'scope');
+  applyProjectOp(entScope, { type: 'set_display_transform', slot: 'gui', translation: [0, 1, 0], rotation: [0, 0, 0], scale: [1, 1, 1] });
+  applyProjectOp(entScope, { type: 'add_bounding_box', name: 'bb', from: [0, 0, 0], to: [1, 1, 1] });
+  const scIssues = validateProject(entScope).issues.filter((i) => i.check === 'entity_format_scope');
+  assert.ok(scIssues.some((i) => i.target === 'display_transforms' && i.severity === 'warning'));
+  assert.ok(scIssues.some((i) => i.target === 'bounding_boxes' && i.severity === 'info'));
+
+  // F20: resolveAnimationByName
+  assert.equal(resolveAnimationByName([{ name: 'animation.walk' }], 'walk')?.name, 'animation.walk');
+  assert.equal(resolveAnimationByName([{ name: 'animation.walk' }], undefined)?.name, 'animation.walk');
+  assert.equal(resolveAnimationByName([{ name: 'animation.walk' }], 'typo'), null);
+
+  // F21: compileBedrockGeometry opts.offset shifts bone, cube, locator AND texture_mesh by exact internal delta
+  const offProj = createProject({ identifier: 'off' });
+  applyProjectOp(offProj, { type: 'add_bone', name: 'root', origin: [2, 10, 0] });
+  applyProjectOp(offProj, { type: 'add_cube', name: 'c', bone: 'root', from: [-4, 8, -3], to: [4, 16, 3], origin: [1, 12, 0], rotation: [10, 20, 0] });
+  applyProjectOp(offProj, { type: 'add_locator', name: 'l', bone: 'root', position: [3, 12, 5], rotation: [0, 15, 0] });
+  applyProjectOp(offProj, { type: 'add_texture_mesh', name: 'tm', bone: 'root', texture_name: 'default', origin: [6, 22, 4] });
+  const baseParsed = parseBedrockGeometry(compileBedrockGeometry(offProj));
+  const offParsed = parseBedrockGeometry(compileBedrockGeometry(offProj, { offset: [10, 5, 3] }));
+  assert.deepEqual(offParsed.bones[0].origin, baseParsed.bones[0].origin.map((v, i) => v + [10, 5, 3][i]));
+  assert.deepEqual(offParsed.cubes[0].from, baseParsed.cubes[0].from.map((v, i) => v + [10, 5, 3][i]));
+  assert.deepEqual(offParsed.locators[0].position, baseParsed.locators[0].position.map((v, i) => v + [10, 5, 3][i]));
+  assert.deepEqual(offParsed.texture_meshes[0].origin, baseParsed.texture_meshes[0].origin.map((v, i) => v + [10, 5, 3][i]));
+
+  // F22: BEDROCK_RUST_BIN pointing at a directory returns null; runRustAccelSafe falls back cleanly
+  const tmpDir = mkdtempSync(join(tmpdir(), 'bb-rust-dir-'));
+  const prevEnv = process.env.BEDROCK_RUST_BIN;
+  try {
+    process.env.BEDROCK_RUST_BIN = tmpDir;
+    assert.equal(isRustAcceleratorAvailable(), false);
+    assert.equal(runRustAccelSafe('molang', {}, () => ({ fallback: true })).fallback, true);
+  } finally {
+    if (prevEnv === undefined) delete process.env.BEDROCK_RUST_BIN;
+    else process.env.BEDROCK_RUST_BIN = prevEnv;
+    rmSync(tmpDir, { recursive: true, force: true });
+  }
+
+  // I1: legacy bind_pose_rotation applies to owning bone cubes only, stays 1.8.0 stable across round-trips, and bakes on modern upgrade
+  const pigLike = {
+    format_version: '1.8.0',
+    'geometry.pig_like_bpr': {
+      texturewidth: 64,
+      textureheight: 32,
+      bones: [
+        { name: 'body', pivot: [0, 13, 2], bind_pose_rotation: [90, 0, 0], cubes: [{ origin: [-5, 7, -5], size: [10, 16, 8], uv: [28, 8] }] },
+        { name: 'head', parent: 'body', pivot: [0, 12, -6], cubes: [{ origin: [-4, 8, -14], size: [8, 8, 8], uv: [0, 0] }] },
+        { name: 'leg', parent: 'body', pivot: [3, 6, 7], cubes: [{ origin: [1, 0, 5], size: [4, 6, 4], uv: [0, 16] }] },
+      ],
+    },
+  };
+  const aabbOf = (proj) => {
+    const min = [Infinity, Infinity, Infinity];
+    const max = [-Infinity, -Infinity, -Infinity];
+    for (const tri of triangulateProject(proj)) {
+      for (const p of tri.positions) {
+        for (let i = 0; i < 3; i++) {
+          if (p[i] < min[i]) min[i] = p[i];
+          if (p[i] > max[i]) max[i] = p[i];
+        }
+      }
+    }
+    return { min: min.map((v) => Math.round(v * 1000) / 1000), max: max.map((v) => Math.round(v * 1000) / 1000) };
+  };
+  const pigProj = parseLegacyBedrockGeometry(pigLike);
+  assert.deepEqual(pigProj.bones.find((b) => b.name === 'body').rotation, [0, 0, 0]);
+  const pigBox = aabbOf(pigProj);
+  assert.deepEqual(pigBox.min, [-5, 0, -14]);
+  assert.deepEqual(pigBox.max, [5, 16, 9]);
+  const pigLegacyOut = compileLegacyBedrockGeometry(pigProj);
+  assert.equal(pigLegacyOut.format_version, '1.8.0');
+  assert.deepEqual(aabbOf(parseLegacyBedrockGeometry(pigLegacyOut)), pigBox);
+  const pigModernOut = compileBedrockGeometry(pigProj);
+  const pigModernParsed = parseBedrockGeometry(pigModernOut);
+  assert.equal(pigModernParsed.bones.find((b) => b.name === 'body').bind_pose_rotation, undefined);
+  assert.deepEqual(aabbOf(pigModernParsed), pigBox);
+
+  // I2: sampleAnimationStack + override + evalMolangScript + 7 math.ease_* + buildPreviewEnv
+  const easeNames = ['ease_out_circ', 'ease_in_circ', 'ease_in_out_elastic', 'ease_in_quad', 'ease_in_out_sine', 'ease_in_out_expo', 'ease_in_out_back'];
+  for (const fn of easeNames) {
+    assert.ok(Math.abs(evalMolang(`math.${fn}(10, 20, 0)`) - 10) < 1e-6);
+    assert.ok(Math.abs(evalMolang(`math.${fn}(10, 20, 1)`) - 20) < 1e-6);
+  }
+  const scr = evalMolangScript([
+    'variable.tcos0 = math.cos(query.modified_distance_moved * 38.17) * query.modified_move_speed * 57.3;',
+    'variable.other = variable.tcos0 + 5;',
+  ], { query: { modified_distance_moved: 1.5, modified_move_speed: 0.2 } });
+  assert.equal(scr.ok, true);
+  assert.ok(Math.abs(scr.variable.other - (scr.variable.tcos0 + 5)) < 1e-6);
+  const pe = buildPreviewEnv({ preAnimation: 'variable.tcos0 = 10;', overrideVariables: { tcos0: 45 } });
+  assert.equal(pe.env.variable.tcos0, 45);
+  const stAnims = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.a1': { loop: true, animation_length: 1, bones: { arm: { rotation: [0, 0, 40], position: [2, 0, 0] } } },
+      'animation.a2': { loop: true, animation_length: 1, override_previous_animation: true, bones: { arm: { rotation: [0, 0, 20] } } },
+    },
+  });
+  const stacked = sampleAnimationStack([{ animation: stAnims[0], weight: 1 }, { animation: stAnims[1], weight: 1 }], 0);
+  assert.deepEqual(stacked.pose.arm.rotation, [0, 0, 20]);
+  assert.deepEqual(stacked.pose.arm.position, [-2, 0, 0]);
+  assert.deepEqual(sampleAnimationStack([{ animation: stAnims[0], weight: 0 }], 0).pose, {});
 });
 

@@ -11,7 +11,8 @@ import { createProject, getProjectSummary } from '../core/model.js';
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
-import { compileBedrockAnimations, parseBedrockAnimations, sampleAnimationPose } from '../core/codecs/animation.js';
+import { compileBedrockAnimations, parseBedrockAnimations, resolveAnimationByName, sampleAnimationPose, sampleAnimationStack } from '../core/codecs/animation.js';
+import { buildPreviewEnv } from '../core/preview-env.js';
 import { compileAnimationControllers, parseAnimationControllers } from '../core/codecs/animation-controller.js';
 import { compileVoxelShape } from '../core/codecs/voxel-shape.js';
 import { compileBBModel } from '../core/codecs/bbmodel.js';
@@ -94,7 +95,7 @@ const TOOLS = [
   },
   {
     name: 'bedrock_preset_create',
-    description: 'Create a starter Bedrock model (empty, humanoid, block, crate, or sword). Saves `.bbmodel` when output_path ends in `.bbmodel` (preserving cube names across turns) or Bedrock `.geo.json` otherwise.',
+    description: 'Create a starter Bedrock model. `empty`, `humanoid`, `crate`, and `sword` create `bedrock` entity geometry; `block` creates `bedrock_block` block-model geometry (`item_display_transforms` apply to block models). Saves `.bbmodel` when output_path ends in `.bbmodel` or Bedrock `.geo.json` otherwise.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -258,7 +259,10 @@ const TOOLS = [
         path: { type: 'string' },
         animations: { type: 'object' },
         name: { type: 'string' },
+        anim_stack: { type: 'array', description: 'Optional animation stack entries: [{ name, weight?, time? }] or animation name strings.' },
         time: { type: 'number' },
+        entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
+        variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
         env: { type: 'object' },
       },
     },
@@ -308,7 +312,10 @@ const TOOLS = [
         texture_path: { type: 'string' },
         anim_path: { type: 'string' },
         anim_name: { type: 'string' },
+        anim_stack: { type: 'array', description: 'Optional animation stack entries: [{ name, weight?, time? }] or animation name strings.' },
         time: { type: 'number' },
+        entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
+        variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
         env: { type: 'object' },
         output_path: { type: 'string' },
         view: { type: 'string', enum: ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'] },
@@ -342,6 +349,9 @@ const TOOLS = [
         cell_height: { type: 'number' },
         cols: { type: 'number' },
         mode: { type: 'string', enum: ['shaded', 'textured', 'normals', 'wireframe'] },
+        entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
+        variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
+        env: { type: 'object' },
         show_locators: { type: 'boolean' },
         locators_xray: { type: 'boolean' },
         output_path: { type: 'string' },
@@ -670,9 +680,38 @@ function callTool(name, args, workspaceRoot) {
       const animProj = args.animations
         ? parseAnyBedrockJSON(args.animations)
         : parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.path, { mustBeFile: true }), 'utf8')));
-      const anim = animProj.animations.find((a) => a.name === args.name) || animProj.animations[0];
+      const atTime = Number(args.time) || 0;
+      const baseEnv = args.env || {};
+      const preAnim = args.entity_json_path
+        ? (() => {
+            const ent = parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.entity_json_path, { mustBeFile: true }), 'utf8'));
+            return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+              || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+              || null;
+          })()
+        : null;
+      const built = buildPreviewEnv({
+        baseEnv,
+        variablePlaceholders: args.variable_placeholders ?? animProj.variable_placeholders ?? null,
+        preAnimation: preAnim,
+        overrideVariables: baseEnv.variable || baseEnv.v || null,
+        time: atTime,
+      });
+      if (Array.isArray(args.anim_stack) && args.anim_stack.length > 0) {
+        const stackEntries = args.anim_stack.map((item) => {
+          const nm = typeof item === 'string' ? item : item.name;
+          const anim = resolveAnimationByName(animProj.animations, nm);
+          if (!anim) throw new Error(`Animation '${nm}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+          return { animation: anim, weight: typeof item === 'object' ? item.weight : undefined, time: typeof item === 'object' ? item.time : undefined };
+        });
+        return wrapResult({ stack: args.anim_stack, ...sampleAnimationStack(stackEntries, atTime, built.env) });
+      }
+      const anim = resolveAnimationByName(animProj.animations, args.name);
+      if (args.name && !anim) {
+        throw new Error(`Animation '${args.name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+      }
       if (!anim) throw new Error('Animation not found');
-      return wrapResult({ animation: anim.name, ...sampleAnimationPose(anim, Number(args.time) || 0, args.env || {}) });
+      return wrapResult({ animation: anim.name, ...sampleAnimationPose(anim, atTime, built.env) });
     }
     case 'bedrock_convert': {
       const project = loadModel(args, workspaceRoot);
@@ -733,22 +772,37 @@ function callTool(name, args, workspaceRoot) {
       const texture = args.texture_path
         ? decodePNG(readFileSync(resolveJailedPath(workspaceRoot, args.texture_path, { mustBeFile: true })))
         : (embeddedPng ? decodePNG(embeddedPng) : null);
+      const atTime = Number(args.time ?? 0);
+      const baseEnv = args.env || {};
+      const preAnim = args.entity_json_path
+        ? (() => {
+            const ent = parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.entity_json_path, { mustBeFile: true }), 'utf8'));
+            return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+              || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+              || null;
+          })()
+        : null;
+      const built = buildPreviewEnv({
+        baseEnv,
+        variablePlaceholders: args.variable_placeholders ?? project.variable_placeholders ?? null,
+        preAnimation: preAnim,
+        overrideVariables: baseEnv.variable || baseEnv.v || null,
+        time: atTime,
+      });
       let pose = null;
       if (args.anim_path) {
         const animProj = parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')));
-        const anim = args.anim_name
-          ? animProj.animations.find((a) => a.name === args.anim_name)
-          : animProj.animations[0];
+        const anim = resolveAnimationByName(animProj.animations, args.anim_name);
         if (args.anim_name && !anim) {
-          throw new Error(`Animation '${args.anim_name}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
         }
-        if (anim) pose = sampleAnimationPose(anim, Number(args.time ?? 0), args.env || {}).pose;
+        if (anim) pose = sampleAnimationPose(anim, atTime, built.env).pose;
       } else if (args.anim_name) {
-        const anim = (project.animations || []).find((a) => a.name === args.anim_name);
+        const anim = resolveAnimationByName(project.animations, args.anim_name);
         if (!anim) {
-          throw new Error(`Animation '${args.anim_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}`);
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
         }
-        pose = sampleAnimationPose(anim, Number(args.time ?? 0), args.env || {}).pose;
+        pose = sampleAnimationPose(anim, atTime, built.env).pose;
       }
       const rendered = renderProjectPNG(project, {
         view: args.view || 'iso',
@@ -773,21 +827,36 @@ function callTool(name, args, workspaceRoot) {
         ? decodePNG(readFileSync(resolveJailedPath(workspaceRoot, args.texture_path, { mustBeFile: true })))
         : (embeddedPng ? decodePNG(embeddedPng) : null);
       let frames = [];
-      if (args.anim_path || (args.anim_name && project.animations?.length)) {
+      if (args.anim_path || args.anim_name) {
         const animProj = args.anim_path
           ? parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')))
           : project;
-        const anim = args.anim_name
-          ? animProj.animations.find((a) => a.name === args.anim_name)
-          : animProj.animations[0];
+        const anim = resolveAnimationByName(animProj.animations, args.anim_name);
         if (args.anim_name && !anim) {
-          throw new Error(`Animation '${args.anim_name}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
         }
         if (!anim) throw new Error('Animation not found');
         const count = Math.max(2, Math.min(16, Number(args.frames ?? 6)));
         const duration = Number(args.duration ?? (anim.length > 0 ? anim.length : 1));
+        const baseEnv = args.env || {};
+        const preAnim = args.entity_json_path
+          ? (() => {
+              const ent = parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.entity_json_path, { mustBeFile: true }), 'utf8'));
+              return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+                || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+                || null;
+            })()
+          : null;
         for (let i = 0; i < count; i++) {
-          frames.push({ view: args.view || 'iso', pose: sampleAnimationPose(anim, (duration * i) / count, args.env || {}).pose });
+          const ft = (duration * i) / count;
+          const built = buildPreviewEnv({
+            baseEnv,
+            variablePlaceholders: args.variable_placeholders ?? project.variable_placeholders ?? null,
+            preAnimation: preAnim,
+            overrideVariables: baseEnv.variable || baseEnv.v || null,
+            time: ft,
+          });
+          frames.push({ view: args.view || 'iso', pose: sampleAnimationPose(anim, ft, built.env).pose });
         }
       } else {
         const views = Array.isArray(args.views) && args.views.length > 0 ? args.views : ['iso', 'front', 'right', 'back'];
@@ -860,8 +929,8 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.4.0',
-              engine: isRustAcceleratorAvailable() ? 'node+rust' : 'node',
+              version: '1.5.0',
+              engine: 'node',
             },
           },
         });

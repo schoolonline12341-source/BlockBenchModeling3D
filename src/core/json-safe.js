@@ -5,7 +5,7 @@
  */
 
 export function stripJsonComments(input) {
-  const s = String(input);
+  const s = String(input).replace(/^\uFEFF/, '');
   let out = '';
   let i = 0;
   let inString = false;

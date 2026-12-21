@@ -171,25 +171,47 @@ export function packUVAtlas(project, opts = {}) {
       items.push({ kind: 'cube', cube, w: iw + padding, h: ih + padding, rawW: iw, rawH: ih });
     }
   } else {
+    // Pure-translation per_face pack: preserves existing face.uv_size (including negative mirrors) and face.rotation intact!
     for (const cube of project.cubes) {
       if (cube.export === false) continue;
-      const [sx, sy, sz] = getCubeSize(cube, false).map((v) => Math.max(0, Math.ceil(v)));
-      const faceDims = {
-        north: [sx, sy],
-        south: [sx, sy],
-        east: [sz, sy],
-        west: [sz, sy],
-        up: [sx, sz],
-        down: [sx, sz],
-      };
-      for (const [faceName, [fw, fh]] of Object.entries(faceDims)) {
+      if (cube.box_uv) {
+        const rects = computeBoxUVRects(cube, false);
+        for (const fn of FACE_NAMES) {
+          const r = rects[fn];
+          if (!r) continue;
+          if (!cube.faces) cube.faces = {};
+          cube.faces[fn] = {
+            uv: [r[0], r[1]],
+            uv_size: [r[2] - r[0], r[3] - r[1]],
+            rotation: cube.faces[fn]?.rotation || 0,
+            material_instance: cube.faces[fn]?.material_instance || null,
+            enabled: cube.faces[fn]?.enabled !== false,
+          };
+        }
+      }
+      for (const faceName of FACE_NAMES) {
         const f = cube.faces?.[faceName];
-        if (!f || f.enabled === false || fw <= 0 || fh <= 0) continue;
-        const rot = ((Number(f.rotation) || 0) % 360 + 360) % 360;
-        const swapped = rot === 90 || rot === 270;
-        const packW = swapped ? fh : fw;
-        const packH = swapped ? fw : fh;
-        items.push({ kind: 'face', cube, faceName, w: packW + padding, h: packH + padding, rawW: packW, rawH: packH, origW: fw, origH: fh, swapped });
+        if (!f || f.enabled === false) continue;
+        const u0 = Number(f.uv?.[0]) || 0;
+        const v0 = Number(f.uv?.[1]) || 0;
+        const uw = Number(f.uv_size?.[0]) || 0;
+        const vh = Number(f.uv_size?.[1]) || 0;
+        if (uw === 0 && vh === 0) continue;
+        const minU = Math.min(u0, u0 + uw);
+        const minV = Math.min(v0, v0 + vh);
+        const spanW = Math.max(1, Math.ceil(Math.abs(uw)));
+        const spanH = Math.max(1, Math.ceil(Math.abs(vh)));
+        items.push({
+          kind: 'face',
+          cube,
+          faceName,
+          w: spanW + padding,
+          h: spanH + padding,
+          rawW: spanW,
+          rawH: spanH,
+          dxFromMin: u0 - minU,
+          dyFromMin: v0 - minV,
+        });
       }
     }
   }
@@ -250,9 +272,15 @@ export function packUVAtlas(project, opts = {}) {
     } else {
       it.cube.box_uv = false;
       const face = it.cube.faces[it.faceName];
-      face.uv = [x, y];
-      face.uv_size = [it.rawW, it.rawH];
-      mappings.push({ cube: it.cube.name, uuid: it.cube.uuid, face: it.faceName, uv: [x, y], uv_size: [it.rawW, it.rawH] });
+      // Shift uv by pure translation so signed uv_size (mirroring) and uv_rotation stay untouched
+      face.uv = [x + it.dxFromMin, y + it.dyFromMin];
+      mappings.push({
+        cube: it.cube.name,
+        uuid: it.cube.uuid,
+        face: it.faceName,
+        uv: [...face.uv],
+        uv_size: [...face.uv_size],
+      });
     }
   }
 
@@ -289,6 +317,11 @@ export function packUVAtlas(project, opts = {}) {
     }
   }
 
+  const warnings = [];
+  if (shouldRemap && !srcTex) {
+    warnings.push('UVs were repacked without a source texture; painted pixels (if stored in an external PNG) were NOT remapped.');
+  }
+
   return {
     mode,
     texture_width: finalW,
@@ -298,7 +331,8 @@ export function packUVAtlas(project, opts = {}) {
     packed_items: mappings.length,
     texture_remapped: Boolean(remappedTexture),
     remapped_pixels: remappedPixels,
-    ...(opts.texture && remappedTexture ? { texture: remappedTexture } : {}),
+    ...(remappedTexture ? { texture: remappedTexture } : {}),
+    warnings,
     mappings,
   };
 }

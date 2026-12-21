@@ -3,7 +3,7 @@
  */
 
 import { flipPivotX, flipRotXY, roundNum, v3AllEqual, v3Round } from '../math.js';
-import { calculateVisibleBox, createBone, createCube, createLocator, createProject, getCubeSize } from '../model.js';
+import { calculateVisibleBox, createBone, createCube, createLocator, createNullObject, createProject, getCubeSize } from '../model.js';
 
 export function isLegacyBedrockGeo(json) {
   if (!json || typeof json !== 'object') return false;
@@ -20,11 +20,17 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
   if (keys.length === 0) {
     throw new Error('No geometry.<name> entry found');
   }
-  const chosenKey = opts.identifier
-    ? keys.find((k) => k === opts.identifier || k === `geometry.${opts.identifier}`)
-    : keys[0];
-  if (!chosenKey) {
-    throw new Error(`Legacy geometry '${opts.identifier}' not found`);
+  let chosenKey = keys[0];
+  if (opts.identifier) {
+    chosenKey = keys.find((k) => k === opts.identifier || k === `geometry.${opts.identifier}`);
+    if (!chosenKey) {
+      throw new Error(`Legacy geometry '${opts.identifier}' not found`);
+    }
+  } else if (typeof opts.index === 'number') {
+    if (opts.index < 0 || opts.index >= keys.length) {
+      throw new Error(`Legacy geometry index ${opts.index} out of bounds (0..${keys.length - 1})`);
+    }
+    chosenKey = keys[opts.index];
   }
 
   const geo = json[chosenKey];
@@ -51,9 +57,9 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
 
   for (const b of Array.isArray(geo.bones) ? geo.bones : []) {
     const bonePivot = Array.isArray(b.pivot) ? flipPivotX(b.pivot) : [0, 0, 0];
-    const hasBindPose = Array.isArray(b.bind_pose_rotation);
-    const rawRot = Array.isArray(b.rotation) ? b.rotation : (hasBindPose ? b.bind_pose_rotation : null);
-    const boneRot = rawRot ? flipRotXY(rawRot) : [0, 0, 0];
+    const hasBindPose = Array.isArray(b.bind_pose_rotation) && b.bind_pose_rotation.some((v) => Number(v) !== 0);
+    // Keep `bind_pose_rotation` separate from `bone.rotation` (child bones in legacy 1.8.0 are already post-bpr!).
+    const boneRot = Array.isArray(b.rotation) ? flipRotXY(b.rotation) : [0, 0, 0];
     const bone = createBone({
       name: b.name || 'bone',
       parent: b.parent || null,
@@ -96,7 +102,13 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
 
     if (b.locators && typeof b.locators === 'object') {
       for (const [k, rawLoc] of Object.entries(b.locators)) {
-        if (Array.isArray(rawLoc)) {
+        if (k.startsWith('_null_') && Array.isArray(rawLoc)) {
+          project.null_objects.push(createNullObject({
+            name: k.slice(6),
+            bone: bone.name,
+            position: flipPivotX(rawLoc),
+          }));
+        } else if (Array.isArray(rawLoc)) {
           project.locators.push(createLocator({
             name: k,
             bone: bone.name,
@@ -140,6 +152,15 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
     if (!locatorsByBone.has(key)) locatorsByBone.set(key, []);
     locatorsByBone.get(key).push(l);
   }
+  const nullsByBone = new Map();
+  for (const n of project.null_objects || []) {
+    if (n.export === false) continue;
+    const rawKey = (n.bone || '').toLowerCase();
+    const key = rawKey && knownBones.has(rawKey) ? rawKey : 'bb_main';
+    if (key === 'bb_main' && !knownBones.has('bb_main')) needsBbMain = true;
+    if (!nullsByBone.has(key)) nullsByBone.set(key, []);
+    nullsByBone.get(key).push(n);
+  }
 
   const allBones = [...project.bones];
   if (needsBbMain) {
@@ -150,7 +171,10 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
   const byName = new Map(allBones.map((b) => [b.name.toLowerCase(), b]));
   for (const g of allBones) {
     const key = g.name.toLowerCase();
-    const hasOwn = (cubesByBone.get(key)?.length || 0) > 0 || (locatorsByBone.get(key)?.length || 0) > 0;
+    const hasOwn =
+      (cubesByBone.get(key)?.length || 0) > 0 ||
+      (locatorsByBone.get(key)?.length || 0) > 0 ||
+      (nullsByBone.get(key)?.length || 0) > 0;
     if (hasOwn && g.export !== false) {
       let curr = g;
       const seen = new Set();
@@ -168,15 +192,17 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
     if (g.export === false && !hasExportableDescendants.has(key)) continue;
     const bCubes = cubesByBone.get(key) || [];
     const bLocs = locatorsByBone.get(key) || [];
+    const bNulls = nullsByBone.get(key) || [];
     if (!exportEmptyGroups && !hasExportableDescendants.has(key)) continue;
 
     const boneObj = { name: g.name };
     if (g.parent) boneObj.parent = g.parent;
     boneObj.pivot = flipPivotX(g.origin);
+    if (!v3AllEqual(g.rotation, 0)) {
+      boneObj.rotation = flipRotXY(g.rotation);
+    }
     if (Array.isArray(g.bind_pose_rotation) && !v3AllEqual(g.bind_pose_rotation, 0)) {
       boneObj.bind_pose_rotation = flipRotXY(g.bind_pose_rotation);
-    } else if (!v3AllEqual(g.rotation, 0)) {
-      boneObj.rotation = flipRotXY(g.rotation);
     }
     if (g.reset) boneObj.reset = true;
     if (g.mirror_uv) boneObj.mirror = true;
@@ -195,9 +221,10 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
         return out;
       });
     }
-    if (bLocs.length > 0) {
+    if (bLocs.length > 0 || bNulls.length > 0) {
       boneObj.locators = {};
       for (const l of bLocs) boneObj.locators[l.name] = flipPivotX(l.position);
+      for (const n of bNulls) boneObj.locators[`_null_${n.name}`] = flipPivotX(n.position);
     }
     bones.push(boneObj);
   }
@@ -214,8 +241,9 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
   }
   if (bones.length > 0) geo.bones = bones;
 
+  const hasBpr = bones.some((bn) => Array.isArray(bn.bind_pose_rotation));
   return {
-    format_version: opts.format_version || '1.10.0',
+    format_version: opts.format_version || (hasBpr ? '1.8.0' : '1.10.0'),
     [`geometry.${project.identifier || 'unknown'}`]: geo,
   };
 }

@@ -308,7 +308,15 @@ export function computeBoneWorldMatrices(project, poseMap = null) {
     const local = m4FromPivotTransform(bone.origin, rot, scale, pos);
     let world = local;
     if (bone.parent && byName.has(bone.parent.toLowerCase())) {
-      world = m4Mul(solve(byName.get(bone.parent.toLowerCase())), local);
+      const parentWorld = solve(byName.get(bone.parent.toLowerCase()));
+      if (pose?.rotation_global === true) {
+        // Keep bone pivot following parent transform, apply bone rotation in entity space around bone.origin
+        const wp = m4TransformPoint(parentWorld, bone.origin);
+        const shift = m4Translate(wp[0] - bone.origin[0], wp[1] - bone.origin[1], wp[2] - bone.origin[2]);
+        world = m4Mul(shift, local);
+      } else {
+        world = m4Mul(parentWorld, local);
+      }
     }
     visiting.delete(key);
     cache.set(key, world);
@@ -329,4 +337,28 @@ export function computeCubeWorldMatrix(cube, boneWorld) {
   }
   const local = m4FromPivotTransform(cube.origin, cube.rotation);
   return m4Mul(parentMat, local);
+}
+
+/**
+ * Compute world transform matrix of a cube including legacy `bind_pose_rotation`
+ * applied ONLY to cubes owned directly by the bone carrying `bind_pose_rotation`
+ * (child bones in legacy 1.8.0 models are already authored in post-bpr space).
+ */
+export function computeCubeRenderMatrix(project, cube, boneWorld) {
+  const parentMat = boneWorld || m4Identity();
+  let bprBone = null;
+  if (cube.bone && project && Array.isArray(project.bones)) {
+    const bl = String(cube.bone).toLowerCase();
+    bprBone = project.bones.find((b) =>
+      b.name.toLowerCase() === bl &&
+      Array.isArray(b.bind_pose_rotation) &&
+      b.bind_pose_rotation.some((v) => Number(v) !== 0),
+    ) || null;
+  }
+  const localCube = v3AllEqual(cube.rotation, 0)
+    ? m4Identity()
+    : m4FromPivotTransform(cube.origin, cube.rotation);
+  if (!bprBone) return m4Mul(parentMat, localCube);
+  const localBpr = m4Mul(m4FromPivotTransform(bprBone.origin, bprBone.bind_pose_rotation), localCube);
+  return m4Mul(parentMat, localBpr);
 }

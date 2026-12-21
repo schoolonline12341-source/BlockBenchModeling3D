@@ -8,7 +8,8 @@ import { calculateVisibleBox, createProject, getProjectSummary } from '../core/m
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry, isModernBedrockGeo, listGeometries } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
-import { compileBedrockAnimations, parseBedrockAnimations, sampleAnimationPose } from '../core/codecs/animation.js';
+import { compileBedrockAnimations, parseBedrockAnimations, resolveAnimationByName, sampleAnimationPose, sampleAnimationStack } from '../core/codecs/animation.js';
+import { buildPreviewEnv } from '../core/preview-env.js';
 import { compileAnimationControllers } from '../core/codecs/animation-controller.js';
 import { compileVoxelShape } from '../core/codecs/voxel-shape.js';
 import { compileBBModel } from '../core/codecs/bbmodel.js';
@@ -108,21 +109,21 @@ function printHelp() {
 
 Usage:
   bedrock-bb capabilities
-  bedrock-bb preset <empty|humanoid|block|crate|sword> [--identifier NAME] [-o out.geo.json]
+  bedrock-bb preset <empty|humanoid|block|crate|sword> [--identifier NAME] [-o out.geo.json] (block is for bedrock_block; others are entity bedrock models)
   bedrock-bb create [--preset empty|humanoid|block|crate|sword] [--identifier NAME] [--format bedrock|bedrock_block] [--texture-size WxH] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [--paint-file paint.json --paint-out tex.png] [-o out.geo.json]
-  bedrock-bb info <file.json>
+  bedrock-bb info <file.json> [--geometry NAME | --geo-index N]
   bedrock-bb validate <file.json> [--strict] [--json]
-  bedrock-bb edit <file.json> [--ops-file ops.json] [--op '<json>'] [--pack-uv] [-o out.geo.json]
+  bedrock-bb edit <file.json> [--geometry NAME | --geo-index N] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [-o out.geo.json]
   bedrock-bb paint <file.json|.bbmodel> [--base tex.png] [--ops-file paint.json] [--op '<json>'] [--embed-into model.bbmodel] -o out.png
   bedrock-bb texture-info <file.json|.bbmodel> [--texture tex.png]
-  bedrock-bb pack-uv <file.json|.bbmodel> [--mode box_uv|per_face] [--padding N] [-o out.geo.json|out.bbmodel]
+  bedrock-bb pack-uv <file.json|.bbmodel> [--mode box_uv|per_face] [--padding N] [--texture tex.png] [--texture-out out.png] [--no-remap-texture] [-o out.geo.json|out.bbmodel]
   bedrock-bb texture-template <file.json|.bbmodel> -o sheet.png [--scale N]
   bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
-  bedrock-bb animate <anim.json|model.bbmodel> [--name NAME] [--time SEC] [--env '{}']
-  bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--texture tex.png] [--pack-uv] [--ascii] [-o out]
+  bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--env '{}']
+  bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--geometry NAME | --geo-index N] [--texture tex.png] [--pack-uv] [--ascii] [-o out]
   bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--no-exports] [--no-turnaround] [--show-locators]
-  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe] [--size WxH] [--wireframe] [--show-locators] [--no-grid] [--anim anim.json --anim-name NAME --time SEC]
-  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe] [--wireframe] [--show-locators] [--no-grid]
+  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe] [--size WxH] [--wireframe] [--show-locators] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--time SEC]
+  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe] [--wireframe] [--show-locators] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
   bedrock-bb diff <a.json> <b.json>
   bedrock-bb serve [--host 127.0.0.1|0.0.0.0] [--port 8080] [--auth-token TOKEN | --token-file FILE | --generate-token | --unsafe-no-auth] [--allowed-hosts a,b] [--allowed-origins a,b] [--workspace DIR] [--api-only] [--rate-limit N]
@@ -148,7 +149,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.4.0',
+      version: '1.5.0',
       engine: 'node',
       node: process.version,
       rust_accelerator_active: false,
@@ -229,11 +230,14 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const file = positionals[1];
     if (!file) throw new Error('Missing input file');
     const raw = readJsonFile(file);
-    const project = parseAnyBedrockJSON(raw);
+    const parseOpts = {};
+    if (flags.geometry) parseOpts.identifier = String(flags.geometry);
+    else if (flags['geo-index'] !== undefined) parseOpts.index = Number(flags['geo-index']);
+    const project = parseAnyBedrockJSON(raw, parseOpts);
     const out = {
       file,
       summary: getProjectSummary(project),
-      geometries: isModernBedrockGeo(raw) ? listGeometries(raw) : [],
+      geometries: listGeometries(raw),
       visible_box: calculateVisibleBox(project, true),
       bones: project.bones.map((b) => ({ name: b.name, parent: b.parent, pivot: b.origin, binding: b.binding })),
       cube_names: project.cubes.map((c) => c.name),
@@ -260,13 +264,19 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const file = positionals[1];
     if (!file) throw new Error('Missing input file');
     const existingRaw = readJsonFile(file);
-    const project = parseAnyBedrockJSON(existingRaw);
+    const parseOpts = {};
+    if (flags.geometry) parseOpts.identifier = String(flags.geometry);
+    else if (flags['geo-index'] !== undefined) parseOpts.index = Number(flags['geo-index']);
+    const project = parseAnyBedrockJSON(existingRaw, parseOpts);
     const ops = collectOps(flags);
     const results = ops.map((item) => applyProjectOp(project, item));
     let atlas = null;
     if (flags['pack-uv']) {
       const srcTex = flags.texture ? loadTextureFromFile(resolve(flags.texture)) : null;
-      atlas = packUVAtlas(project, srcTex ? { texture: srcTex } : {});
+      atlas = packUVAtlas(project, {
+        ...(srcTex ? { texture: srcTex } : {}),
+        ...(flags['no-remap-texture'] ? { remapTexture: false } : {}),
+      });
       if (atlas.texture && flags['texture-out']) {
         writeFileEnsureDir(flags['texture-out'], encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba));
       }
@@ -329,16 +339,30 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'pack-uv') {
     const file = positionals[1];
     if (!file) throw new Error('Missing input file');
-    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const raw = readJsonFile(file);
+    const parseOpts = {};
+    if (flags.geometry) parseOpts.identifier = String(flags.geometry);
+    else if (flags['geo-index'] !== undefined) parseOpts.index = Number(flags['geo-index']);
+    const project = parseAnyBedrockJSON(raw, parseOpts);
+    const srcTex = flags.texture ? loadTextureFromFile(resolve(flags.texture)) : null;
     const atlas = packUVAtlas(project, {
       mode: flags.mode,
       padding: flags.padding !== undefined ? Number(flags.padding) : 0,
+      ...(srcTex ? { texture: srcTex } : {}),
+      ...(flags['no-remap-texture'] ? { remapTexture: false } : {}),
     });
-    const compiled = serializeProjectForPath(project, flags.out || '');
+    if (atlas.texture && flags['texture-out']) {
+      writeFileEnsureDir(flags['texture-out'], encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba));
+    }
+    const compiled = serializeProjectForPath(project, flags.out || '', raw);
     if (flags.out) {
       writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
     }
-    process.stdout.write(JSON.stringify({ atlas, saved: flags.out || null }, null, 2) + '\n');
+    process.stdout.write(JSON.stringify({
+      atlas: { ...atlas, texture: undefined },
+      texture_saved: (atlas.texture && flags['texture-out']) ? flags['texture-out'] : null,
+      saved: flags.out || null,
+    }, null, 2) + '\n');
     return 0;
   }
 
@@ -414,11 +438,17 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const target = String(flags.to || 'bedrock').toLowerCase();
     if (!file) throw new Error('Missing input file');
     const rawInput = readJsonFile(file);
-    const project = parseAnyBedrockJSON(rawInput);
+    const parseOpts = {};
+    if (flags.geometry) parseOpts.identifier = String(flags.geometry);
+    else if (flags['geo-index'] !== undefined) parseOpts.index = Number(flags['geo-index']);
+    const project = parseAnyBedrockJSON(rawInput, parseOpts);
     let texturePng = flags.texture ? readFileSync(resolve(flags.texture)) : extractEmbeddedTexturePNG(project);
     if (flags['pack-uv']) {
       const srcTex = texturePng ? decodePNG(texturePng) : null;
-      const atlas = packUVAtlas(project, srcTex ? { texture: srcTex } : {});
+      const atlas = packUVAtlas(project, {
+        ...(srcTex ? { texture: srcTex } : {}),
+        ...(flags['no-remap-texture'] ? { remapTexture: false } : {}),
+      });
       if (atlas.texture) {
         texturePng = encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba);
         if (flags['texture-out']) writeFileEnsureDir(flags['texture-out'], texturePng);
@@ -492,26 +522,50 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const texture = flags.texture
       ? decodePNG(readFileSync(resolve(flags.texture)))
       : (embeddedPng ? decodePNG(embeddedPng) : null);
+    const loadPreAnim = () => {
+      if (!flags['entity-json']) return null;
+      const ent = readJsonFile(flags['entity-json']);
+      return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+        || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+        || null;
+    };
+    const baseEnv = flags.env ? JSON.parse(flags.env) : {};
+    const preAnim = loadPreAnim();
+    const atTime = Number(flags.time ?? 0);
+    const built = buildPreviewEnv({
+      baseEnv,
+      variablePlaceholders: project.variable_placeholders || null,
+      preAnimation: preAnim,
+      overrideVariables: baseEnv.variable || baseEnv.v || null,
+      time: atTime,
+    });
     let pose = null;
-    if (flags.anim) {
+    if (flags['anim-stack']) {
+      const animProj = flags.anim ? parseAnyBedrockJSON(readJsonFile(flags.anim)) : project;
+      const stackEntries = String(flags['anim-stack']).split(',').map((s) => s.trim()).filter(Boolean).map((tok) => {
+        const idx = tok.lastIndexOf(':');
+        const name = idx > 0 ? tok.slice(0, idx) : tok;
+        const weight = idx > 0 ? Number(tok.slice(idx + 1)) : 1;
+        const anim = resolveAnimationByName(animProj.animations, name);
+        if (!anim) throw new Error(`Animation '${name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+        return { animation: anim, weight };
+      });
+      pose = sampleAnimationStack(stackEntries, atTime, built.env).pose;
+    } else if (flags.anim) {
       const animProj = parseAnyBedrockJSON(readJsonFile(flags.anim));
-      const anim = flags['anim-name']
-        ? animProj.animations.find((a) => a.name === flags['anim-name'])
-        : animProj.animations[0];
+      const anim = resolveAnimationByName(animProj.animations, flags['anim-name']);
       if (flags['anim-name'] && !anim) {
-        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
       }
       if (anim) {
-        const env = flags.env ? JSON.parse(flags.env) : {};
-        pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
+        pose = sampleAnimationPose(anim, atTime, built.env).pose;
       }
     } else if (flags['anim-name']) {
-      const anim = (project.animations || []).find((a) => a.name === flags['anim-name']);
+      const anim = resolveAnimationByName(project.animations, flags['anim-name']);
       if (!anim) {
-        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}`);
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
       }
-      const env = flags.env ? JSON.parse(flags.env) : {};
-      pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
+      pose = sampleAnimationPose(anim, atTime, built.env).pose;
     }
     const rendered = renderProjectPNG(project, {
       width,
@@ -553,23 +607,36 @@ export async function runCLI(argv = process.argv.slice(2)) {
       ? decodePNG(readFileSync(resolve(flags.texture)))
       : (embeddedPng ? decodePNG(embeddedPng) : null);
     let frames = [];
-    if (flags.anim || (flags['anim-name'] && project.animations?.length)) {
+    if (flags.anim || flags['anim-name']) {
       const animProj = flags.anim ? parseAnyBedrockJSON(readJsonFile(flags.anim)) : project;
-      const anim = flags['anim-name']
-        ? animProj.animations.find((a) => a.name === flags['anim-name'])
-        : animProj.animations[0];
+      const anim = resolveAnimationByName(animProj.animations, flags['anim-name']);
       if (flags['anim-name'] && !anim) {
-        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
       }
       if (!anim) throw new Error('No animation found in animation source');
       const count = Math.max(2, Math.min(16, Number(flags.frames ?? 6)));
       const duration = Number(flags.duration ?? (anim.length > 0 ? anim.length : 1));
-      const env = flags.env ? JSON.parse(flags.env) : {};
+      const baseEnv = flags.env ? JSON.parse(flags.env) : {};
+      const entPre = flags['entity-json']
+        ? (() => {
+            const ent = readJsonFile(flags['entity-json']);
+            return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+              || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+              || null;
+          })()
+        : null;
       for (let i = 0; i < count; i++) {
         const t = (duration * i) / count;
+        const built = buildPreviewEnv({
+          baseEnv,
+          variablePlaceholders: project.variable_placeholders || null,
+          preAnimation: entPre,
+          overrideVariables: baseEnv.variable || baseEnv.v || null,
+          time: t,
+        });
         frames.push({
           view: flags.view || 'iso',
-          pose: sampleAnimationPose(anim, t, env).pose,
+          pose: sampleAnimationPose(anim, t, built.env).pose,
         });
       }
     } else {
@@ -629,10 +696,42 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const file = positionals[1];
     if (!file) throw new Error('Missing animation file');
     const animProj = parseAnyBedrockJSON(readJsonFile(file));
-    const anim = animProj.animations.find((a) => a.name === flags.name) || animProj.animations[0];
+    const atTime = Number(flags.time ?? 0);
+    const baseEnv = flags.env ? JSON.parse(flags.env) : {};
+    const entPre = flags['entity-json']
+      ? (() => {
+          const ent = readJsonFile(flags['entity-json']);
+          return ent?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+            || ent?.['minecraft:attachable']?.description?.scripts?.pre_animation
+            || null;
+        })()
+      : null;
+    const built = buildPreviewEnv({
+      baseEnv,
+      variablePlaceholders: animProj.variable_placeholders || null,
+      preAnimation: entPre,
+      overrideVariables: baseEnv.variable || baseEnv.v || null,
+      time: atTime,
+    });
+    if (flags['anim-stack']) {
+      const stackEntries = String(flags['anim-stack']).split(',').map((s) => s.trim()).filter(Boolean).map((tok) => {
+        const idx = tok.lastIndexOf(':');
+        const name = idx > 0 ? tok.slice(0, idx) : tok;
+        const weight = idx > 0 ? Number(tok.slice(idx + 1)) : 1;
+        const anim = resolveAnimationByName(animProj.animations, name);
+        if (!anim) throw new Error(`Animation '${name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+        return { animation: anim, weight };
+      });
+      const sampled = sampleAnimationStack(stackEntries, atTime, built.env);
+      process.stdout.write(JSON.stringify({ stack: flags['anim-stack'], ...sampled }, null, 2) + '\n');
+      return 0;
+    }
+    const anim = resolveAnimationByName(animProj.animations, flags.name);
+    if (flags.name && !anim) {
+      throw new Error(`Animation '${flags.name}' not found. Available: ${(animProj.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+    }
     if (!anim) throw new Error('No animation found');
-    const env = flags.env ? JSON.parse(flags.env) : {};
-    const sampled = sampleAnimationPose(anim, Number(flags.time ?? 0), env);
+    const sampled = sampleAnimationPose(anim, atTime, built.env);
     process.stdout.write(JSON.stringify({ animation: anim.name, ...sampled }, null, 2) + '\n');
     return 0;
   }

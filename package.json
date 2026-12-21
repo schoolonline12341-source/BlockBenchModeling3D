@@ -1,6 +1,6 @@
 {
   "name": "bedrock-bb",
-  "version": "1.4.0",
+  "version": "1.5.0",
   "description": "Clean-room headless Bedrock Model recreation of Blockbench: CLI, secured HTTP API (127.0.0.1:8080 / 0.0.0.0:8080), MCP stdio server, software 3D PNG renderer, Molang evaluator, UV packer, exporters, and optional zero-dep Rust accelerator.",
   "type": "module",
   "license": "MIT",

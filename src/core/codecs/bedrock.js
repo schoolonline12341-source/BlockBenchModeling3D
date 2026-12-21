@@ -10,6 +10,7 @@
  */
 
 import { compareVersions, flipPivotX, flipRotXY, roundNum, v3AllEqual, v3Round } from '../math.js';
+import { compileLegacyBedrockGeometry, isLegacyBedrockGeo } from './bedrock-old.js';
 import {
   FACE_NAMES,
   calculateVisibleBox,
@@ -32,18 +33,34 @@ export function isModernBedrockGeo(json) {
 }
 
 /**
- * List geometry identifiers present inside a modern Bedrock geometry file.
+ * List geometry identifiers present inside a modern or legacy Bedrock geometry file.
  */
 export function listGeometries(json) {
-  if (!isModernBedrockGeo(json)) return [];
-  return json['minecraft:geometry'].map((geo, index) => ({
-    index,
-    identifier: geo?.description?.identifier || `geometry.unknown_${index}`,
-    bones: Array.isArray(geo?.bones) ? geo.bones.length : 0,
-    cubes: Array.isArray(geo?.bones)
-      ? geo.bones.reduce((acc, b) => acc + (Array.isArray(b.cubes) ? b.cubes.length : 0), 0)
-      : 0,
-  }));
+  if (isModernBedrockGeo(json)) {
+    return json['minecraft:geometry'].map((geo, index) => ({
+      index,
+      identifier: geo?.description?.identifier || `geometry.unknown_${index}`,
+      bones: Array.isArray(geo?.bones) ? geo.bones.length : 0,
+      cubes: Array.isArray(geo?.bones)
+        ? geo.bones.reduce((acc, b) => acc + (Array.isArray(b.cubes) ? b.cubes.length : 0), 0)
+        : 0,
+    }));
+  }
+  if (json && typeof json === 'object' && !json.animations && !json.animation_controllers && !json['minecraft:voxel_shape']) {
+    const keys = Object.keys(json).filter((k) => k.startsWith('geometry.'));
+    return keys.map((k, index) => {
+      const geo = json[k];
+      return {
+        index,
+        identifier: k,
+        bones: Array.isArray(geo?.bones) ? geo.bones.length : 0,
+        cubes: Array.isArray(geo?.bones)
+          ? geo.bones.reduce((acc, b) => acc + (Array.isArray(b.cubes) ? b.cubes.length : 0), 0)
+          : 0,
+      };
+    });
+  }
+  return [];
 }
 
 /**
@@ -350,6 +367,18 @@ function applyOffset(bones, offset) {
         }
       }
     }
+    if (Array.isArray(bone.texture_meshes)) {
+      for (const tm of bone.texture_meshes) {
+        if (Array.isArray(tm.position)) {
+          tm.position = [
+            roundNum(tm.position[0] + offset[0], 6),
+            // bone.pivot[1] was already shifted by offset[1], and file position[1] is bone-pivot-relative
+            roundNum(tm.position[1], 6),
+            roundNum(tm.position[2] + offset[2], 6),
+          ];
+        }
+      }
+    }
   }
 }
 
@@ -445,7 +474,14 @@ export function compileBedrockGeometry(project, opts = {}) {
 
     const bCubes = cubesByBone.get(key) || [];
     if (bCubes.length > 0) {
-      boneObj.cubes = bCubes.map((c) => compileCube(c, boneObj));
+      // When upgrading a legacy 1.8.0 model with `bind_pose_rotation` to modern 1.12.0+,
+      // bake bpr into directly-owned cubes' pivot/rotation (since 1.12.0+ has no bone bpr).
+      const bpr = g.bind_pose_rotation;
+      const hasBpr = Array.isArray(bpr) && bpr.some((v) => Number(v) !== 0);
+      boneObj.cubes = bCubes.map((c) => compileCube(
+        hasBpr ? { ...c, origin: [...g.origin], rotation: [...bpr] } : c,
+        boneObj,
+      ));
     }
 
     const bTexMeshes = texMeshesByBone.get(key) || [];
@@ -530,6 +566,15 @@ export function compileBedrockGeometry(project, opts = {}) {
  * Merge/overwrite a geometry entry inside an existing multi-geometry Bedrock file.
  */
 export function mergeIntoBedrockFile(existingJson, project, opts = {}) {
+  if (isLegacyBedrockGeo(existingJson)) {
+    const legacy = compileLegacyBedrockGeometry(project, { format_version: existingJson.format_version || '1.8.0' });
+    const cloned = structuredClone(existingJson);
+    for (const [k, v] of Object.entries(legacy)) {
+      if (k === 'format_version') continue;
+      cloned[k] = v;
+    }
+    return cloned;
+  }
   const compiled = compileBedrockGeometry(project, opts);
   const newGeo = compiled['minecraft:geometry'][0];
   if (!isModernBedrockGeo(existingJson)) {

@@ -64,7 +64,11 @@ export function renderProjectPNG(project, opts = {}) {
   const showWire = Boolean(opts.wireframe) || mode === 'wireframe';
   const showLocators = Boolean(opts.showLocators);
 
-  const tris = triangulateProject(project, { pose: opts.pose || null });
+  const tris = triangulateProject(project, {
+    pose: opts.pose || null,
+    texture: opts.texture || null,
+    textures: opts.textures || null,
+  });
 
   // Compute bounding sphere for auto-framing
   let minX = Infinity, minY = Infinity, minZ = Infinity;

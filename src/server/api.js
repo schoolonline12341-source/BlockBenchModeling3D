@@ -9,7 +9,8 @@ import { calculateVisibleBox, getProjectSummary } from '../core/model.js';
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry, isModernBedrockGeo, listGeometries } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
-import { compileBedrockAnimations, parseBedrockAnimations, sampleAnimationPose } from '../core/codecs/animation.js';
+import { compileBedrockAnimations, parseBedrockAnimations, resolveAnimationByName, sampleAnimationPose, sampleAnimationStack } from '../core/codecs/animation.js';
+import { buildPreviewEnv } from '../core/preview-env.js';
 import { compileAnimationControllers } from '../core/codecs/animation-controller.js';
 import { compileVoxelShape } from '../core/codecs/voxel-shape.js';
 import { compileBBModel } from '../core/codecs/bbmodel.js';
@@ -25,7 +26,7 @@ import {
   parseAnyBedrockJSON,
 } from '../core/ops.js';
 import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../core/painter.js';
-import { decodePNG } from '../core/png.js';
+import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
@@ -85,7 +86,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.4.0',
+      version: '1.5.0',
       engine: 'node',
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
@@ -97,7 +98,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.4.0',
+      version: '1.5.0',
       engine: 'node',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png'],
@@ -300,14 +301,21 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     return;
   }
 
-  // Pack UV atlas
+  // Pack UV atlas (supports optional texture_path / texture_base64 or embedded PNG pixel remapping)
   if (method === 'POST' && pathname === '/api/pack-uv') {
     const project = coerceProject(body?.model);
-    const atlas = packUVAtlas(project, body?.options || {});
-    sendJSON(200, {
-      atlas,
+    const loadedTex = loadOptionalTexture(body, workspaceRoot)?.decoded || null;
+    const atlasOpts = { ...(body?.options || {}) };
+    if (loadedTex && !atlasOpts.texture) atlasOpts.texture = loadedTex;
+    const atlas = packUVAtlas(project, atlasOpts);
+    const resp = {
+      atlas: { ...atlas, texture: undefined },
       geometry: compileBedrockGeometry(project),
-    });
+    };
+    if (atlas.texture) {
+      resp.texture_png_base64 = encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba).toString('base64');
+    }
+    sendJSON(200, resp);
     return;
   }
 
@@ -358,26 +366,48 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const project = coerceProject(body?.model);
     const embeddedPng = extractEmbeddedTexturePNG(project);
     const tex = loadOptionalTexture(body, workspaceRoot)?.decoded || (embeddedPng ? decodePNG(embeddedPng) : null);
+    const atTime = Number(body?.time ?? 0);
+    const baseEnv = body?.env || {};
+    const entPre = body?.entity_json
+      ? (body.entity_json?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+        || body.entity_json?.['minecraft:attachable']?.description?.scripts?.pre_animation
+        || null)
+      : null;
+    const built = buildPreviewEnv({
+      baseEnv,
+      variablePlaceholders: body?.variable_placeholders ?? project.variable_placeholders ?? null,
+      preAnimation: entPre,
+      overrideVariables: baseEnv.variable || baseEnv.v || null,
+      time: atTime,
+    });
     let pose = body?.pose || null;
     if (!pose && body?.animation) {
       const animProject = parseAnyBedrockJSON(body.animation);
-      const anim = body.animation_name
-        ? animProject.animations.find((a) => a.name === body.animation_name)
-        : animProject.animations[0];
-      if (body.animation_name && !anim) {
-        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${animProject.animations.map((a) => a.name).join(', ')}` });
-        return;
-      }
-      if (anim) {
-        pose = sampleAnimationPose(anim, Number(body?.time ?? 0), body?.env || {}).pose;
+      if (Array.isArray(body?.anim_stack) && body.anim_stack.length > 0) {
+        const stackEntries = body.anim_stack.map((item) => {
+          const nm = typeof item === 'string' ? item : item.name;
+          const anim = resolveAnimationByName(animProject.animations, nm);
+          if (!anim) throw new Error(`Animation '${nm}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+          return { animation: anim, weight: typeof item === 'object' ? item.weight : undefined, time: typeof item === 'object' ? item.time : undefined };
+        });
+        pose = sampleAnimationStack(stackEntries, atTime, built.env).pose;
+      } else {
+        const anim = resolveAnimationByName(animProject.animations, body.animation_name);
+        if (body.animation_name && !anim) {
+          sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
+          return;
+        }
+        if (anim) {
+          pose = sampleAnimationPose(anim, atTime, built.env).pose;
+        }
       }
     } else if (!pose && body?.animation_name) {
-      const anim = (project.animations || []).find((a) => a.name === body.animation_name);
+      const anim = resolveAnimationByName(project.animations, body.animation_name);
       if (!anim) {
-        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}` });
+        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
         return;
       }
-      pose = sampleAnimationPose(anim, Number(body?.time ?? 0), body?.env || {}).pose;
+      pose = sampleAnimationPose(anim, atTime, built.env).pose;
     }
     const rendered = renderProjectPNG(project, {
       width: body?.width ?? 512,
@@ -412,22 +442,34 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const embeddedPng = extractEmbeddedTexturePNG(project);
     const tex = loadOptionalTexture(body, workspaceRoot)?.decoded || (embeddedPng ? decodePNG(embeddedPng) : null);
     let frames = [];
-    if (body?.animation || (body?.animation_name && project.animations?.length)) {
+    if (body?.animation || body?.animation_name) {
       const animProject = body?.animation ? parseAnyBedrockJSON(body.animation) : project;
-      const anim = body?.animation_name
-        ? animProject.animations.find((a) => a.name === body.animation_name)
-        : animProject.animations[0];
+      const anim = resolveAnimationByName(animProject.animations, body?.animation_name);
       if (body?.animation_name && !anim) {
-        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${animProject.animations.map((a) => a.name).join(', ')}` });
+        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
         return;
       }
       if (anim) {
         const count = Math.max(2, Math.min(16, Number(body?.frames ?? 6)));
         const duration = Number(body?.duration ?? (anim.length > 0 ? anim.length : 1));
+        const baseEnv = body?.env || {};
+        const entPre = body?.entity_json
+          ? (body.entity_json?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+            || body.entity_json?.['minecraft:attachable']?.description?.scripts?.pre_animation
+            || null)
+          : null;
         for (let i = 0; i < count; i++) {
+          const ft = (duration * i) / count;
+          const built = buildPreviewEnv({
+            baseEnv,
+            variablePlaceholders: body?.variable_placeholders ?? project.variable_placeholders ?? null,
+            preAnimation: entPre,
+            overrideVariables: baseEnv.variable || baseEnv.v || null,
+            time: ft,
+          });
           frames.push({
             view: body?.view || 'iso',
-            pose: sampleAnimationPose(anim, (duration * i) / count, body?.env || {}).pose,
+            pose: sampleAnimationPose(anim, ft, built.env).pose,
           });
         }
       }
@@ -497,12 +539,40 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   // Sample Bedrock animation pose at timestamp
   if (method === 'POST' && pathname === '/api/animate') {
     const animProject = parseAnyBedrockJSON(body?.animations ?? body?.animation ?? body);
-    const anim = animProject.animations.find((a) => a.name === body?.name) || animProject.animations[0];
+    const atTime = Number(body?.time ?? 0);
+    const baseEnv = body?.env || {};
+    const entPre = body?.entity_json
+      ? (body.entity_json?.['minecraft:client_entity']?.description?.scripts?.pre_animation
+        || body.entity_json?.['minecraft:attachable']?.description?.scripts?.pre_animation
+        || null)
+      : null;
+    const built = buildPreviewEnv({
+      baseEnv,
+      variablePlaceholders: body?.variable_placeholders ?? animProject.variable_placeholders ?? null,
+      preAnimation: entPre,
+      overrideVariables: baseEnv.variable || baseEnv.v || null,
+      time: atTime,
+    });
+    if (Array.isArray(body?.anim_stack) && body.anim_stack.length > 0) {
+      const stackEntries = body.anim_stack.map((item) => {
+        const nm = typeof item === 'string' ? item : item.name;
+        const anim = resolveAnimationByName(animProject.animations, nm);
+        if (!anim) throw new Error(`Animation '${nm}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}`);
+        return { animation: anim, weight: typeof item === 'object' ? item.weight : undefined, time: typeof item === 'object' ? item.time : undefined };
+      });
+      sendJSON(200, { stack: body.anim_stack, ...sampleAnimationStack(stackEntries, atTime, built.env) });
+      return;
+    }
+    const anim = resolveAnimationByName(animProject.animations, body?.name);
+    if (body?.name && !anim) {
+      sendJSON(400, { error: `Animation '${body.name}' not found. Available: ${(animProject.animations || []).map((a) => a.name).join(', ') || '(none)'}` });
+      return;
+    }
     if (!anim) {
       sendJSON(400, { error: 'No animation found in payload' });
       return;
     }
-    const sampled = sampleAnimationPose(anim, Number(body?.time ?? 0), body?.env || {});
+    const sampled = sampleAnimationPose(anim, atTime, built.env);
     sendJSON(200, { animation: anim.name, ...sampled });
     return;
   }
