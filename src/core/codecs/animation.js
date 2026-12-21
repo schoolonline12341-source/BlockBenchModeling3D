@@ -164,7 +164,7 @@ export function compileBedrockAnimations(animations) {
         const kfs = b.channels?.[ch];
         if (!Array.isArray(kfs) || kfs.length === 0) continue;
         const sorted = [...kfs].sort((x, y) => x.time - y.time);
-        if (sorted.length === 1 && sorted[0].interpolation !== 'catmullrom' && sorted[0].interpolation !== 'bezier' && JSON.stringify(sorted[0].pre) === JSON.stringify(sorted[0].post)) {
+        if (sorted.length === 1 && sorted[0].interpolation !== 'catmullrom' && JSON.stringify(sorted[0].pre) === JSON.stringify(sorted[0].post)) {
           let vec = invertChannelVec(sorted[0].post, ch);
           if (b.rotation_global && ch === 'rotation' && Array.isArray(vec) && vec[0] === 0 && vec[1] === 0 && vec[2] === 0) {
             vec = [0, 0, 0.01];
@@ -190,10 +190,11 @@ export function compileBedrockAnimations(animations) {
                 same = false;
               }
             }
-            if (kf.interpolation === 'catmullrom' || kf.interpolation === 'bezier') {
+            // MS actor_animation:1.8.0 schema only permits linear or catmullrom; bake bezier to linear on export
+            if (kf.interpolation === 'catmullrom') {
               map[tc] = same
-                ? { post, lerp_mode: kf.interpolation }
-                : { pre, post, lerp_mode: kf.interpolation };
+                ? { post, lerp_mode: 'catmullrom' }
+                : { pre, post, lerp_mode: 'catmullrom' };
             } else if (!same) {
               map[tc] = { pre, post };
             } else {
@@ -219,12 +220,26 @@ export function compileBedrockAnimations(animations) {
   };
 }
 
-function evalVec(vec, env) {
+function evalVec(vec, env, baseVec = [0, 0, 0]) {
   return [
-    Number(evalMolang(vec[0], env)) || 0,
-    Number(evalMolang(vec[1], env)) || 0,
-    Number(evalMolang(vec[2], env)) || 0,
+    Number(evalMolang(vec[0], { ...env, thisValue: baseVec[0] })) || 0,
+    Number(evalMolang(vec[1], { ...env, thisValue: baseVec[1] })) || 0,
+    Number(evalMolang(vec[2], { ...env, thisValue: baseVec[2] })) || 0,
   ];
+}
+
+function inferEffectiveLength(animation) {
+  if (animation.length > 0) return animation.length;
+  let maxT = 0;
+  for (const b of Object.values(animation.bones || {})) {
+    for (const kfs of Object.values(b.channels || {})) {
+      if (!Array.isArray(kfs)) continue;
+      for (const kf of kfs) {
+        if (kf.time > maxT) maxT = kf.time;
+      }
+    }
+  }
+  return maxT;
 }
 
 /**
@@ -232,7 +247,7 @@ function evalVec(vec, env) {
  * in Blockbench internal space: { [boneName]: { position, rotation, scale } }.
  */
 export function sampleAnimationPose(animation, time = 0, env = {}) {
-  const length = animation.length || 0;
+  const length = inferEffectiveLength(animation);
   let t = Number(time) || 0;
   if (length > 0) {
     if (animation.loop === 'loop' || animation.loop === true) {
@@ -251,18 +266,19 @@ export function sampleAnimationPose(animation, time = 0, env = {}) {
     for (const ch of ['position', 'rotation', 'scale']) {
       const kfs = b.channels?.[ch];
       if (!Array.isArray(kfs) || kfs.length === 0) continue;
+      const baseVec = ch === 'scale' ? [1, 1, 1] : [0, 0, 0];
       if (kfs.length === 1) {
-        out[ch] = evalVec(kfs[0].post, molangEnv);
+        out[ch] = evalVec(kfs[0].post, molangEnv, baseVec);
         continue;
       }
       // Find bracketing keyframes
       let i1 = kfs.findIndex((kf) => kf.time > t);
       if (i1 === -1) {
-        out[ch] = evalVec(kfs[kfs.length - 1].post, molangEnv);
+        out[ch] = evalVec(kfs[kfs.length - 1].post, molangEnv, baseVec);
         continue;
       }
       if (i1 === 0) {
-        out[ch] = evalVec(kfs[0].pre, molangEnv);
+        out[ch] = evalVec(kfs[0].pre, molangEnv, baseVec);
         continue;
       }
       const k1 = kfs[i1 - 1];
@@ -271,22 +287,22 @@ export function sampleAnimationPose(animation, time = 0, env = {}) {
       const u = span > 1e-8 ? clamp((t - k1.time) / span, 0, 1) : 0;
 
       if (k1.interpolation === 'step') {
-        out[ch] = evalVec(k1.post, molangEnv);
+        out[ch] = evalVec(k1.post, molangEnv, baseVec);
       } else if (k1.interpolation === 'catmullrom' || k2.interpolation === 'catmullrom') {
         const k0 = kfs[Math.max(0, i1 - 2)];
         const k3 = kfs[Math.min(kfs.length - 1, i1 + 1)];
-        const p0 = evalVec(k0.post, molangEnv);
-        const p1 = evalVec(k1.post, molangEnv);
-        const p2 = evalVec(k2.pre, molangEnv);
-        const p3 = evalVec(k3.pre, molangEnv);
+        const p0 = evalVec(k0.post, molangEnv, baseVec);
+        const p1 = evalVec(k1.post, molangEnv, baseVec);
+        const p2 = evalVec(k2.pre, molangEnv, baseVec);
+        const p3 = evalVec(k3.pre, molangEnv, baseVec);
         out[ch] = [
           catmullRom(p0[0], p1[0], p2[0], p3[0], u),
           catmullRom(p0[1], p1[1], p2[1], p3[1], u),
           catmullRom(p0[2], p1[2], p2[2], p3[2], u),
         ];
       } else {
-        const a = evalVec(k1.post, molangEnv);
-        const bVec = evalVec(k2.pre, molangEnv);
+        const a = evalVec(k1.post, molangEnv, baseVec);
+        const bVec = evalVec(k2.pre, molangEnv, baseVec);
         out[ch] = [
           a[0] + (bVec[0] - a[0]) * u,
           a[1] + (bVec[1] - a[1]) * u,

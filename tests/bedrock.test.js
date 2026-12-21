@@ -18,7 +18,8 @@ import { computeBoxUVRects, packUVAtlas, generateTemplateTexture, findBoxUVOverl
 import { decodePNG, encodePNG } from '../src/core/png.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../src/core/renderer.js';
 import { validateProject } from '../src/core/validator.js';
-import { createPresetProject, applyProjectOp, applyAnimationOp, buildBedrockPackArtifacts, parseAnyBedrockJSON, diffProjects, ProjectHistory } from '../src/core/ops.js';
+import { createPresetProject, applyProjectOp, applyAnimationOp, buildBedrockPackArtifacts, parseAnyBedrockJSON, serializeProjectForPath, diffProjects, ProjectHistory } from '../src/core/ops.js';
+import { parseJSONWithComments } from '../src/core/json-safe.js';
 import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../src/core/painter.js';
 import { applyShapeBuilder } from '../src/core/shapes.js';
 import { getCapabilities } from '../src/core/capabilities.js';
@@ -1035,3 +1036,205 @@ test('v1.3: CORS preflight permits DELETE for workspace file cleanup', async () 
     rmSync(ws, { recursive: true, force: true });
   }
 });
+
+test('v1.4: F1/F2/F9/F19/F21 empty bones, humanoid X-flip + rightItem/leftItem, rotated cube pivot center, display_transforms gate, applyOffset sign', () => {
+  const human = createPresetProject('humanoid', 'player');
+  assert.ok(human.bones.some((b) => b.name === 'rightItem' && b.parent === 'rightArm'));
+  assert.ok(human.bones.some((b) => b.name === 'leftItem' && b.parent === 'leftArm'));
+  const geo = compileBedrockGeometry(human);
+  assert.equal(geo.format_version, '1.12.0');
+  assert.equal(geo['minecraft:geometry'][0].item_display_transforms, undefined);
+  const byName = new Map(geo['minecraft:geometry'][0].bones.map((b) => [b.name, b]));
+  assert.deepEqual(byName.get('rightArm').pivot, [-5, 22, 0]);
+  assert.deepEqual(byName.get('leftArm').pivot, [5, 22, 0]);
+  assert.deepEqual(byName.get('rightArm').cubes[0].origin, [-8, 12, -2]);
+  assert.deepEqual(byName.get('leftArm').cubes[0].origin, [4, 12, -2]);
+  assert.ok(byName.has('rightItem')); // F1: empty group preserved by default
+
+  // F9: rotated cube with omitted pivot defaults to box center in file space
+  const rotCube = parseBedrockGeometry({
+    format_version: '1.21.0',
+    'minecraft:geometry': [{
+      description: { identifier: 'geometry.rot_test', texture_width: 16, texture_height: 16 },
+      bones: [{ name: 'b', pivot: [0, 0, 0], cubes: [{ origin: [2, 4, 6], size: [4, 6, 8], rotation: [15, 0, 0] }] }],
+    }],
+  });
+  const compiledRot = compileBedrockGeometry(rotCube);
+  assert.deepEqual(compiledRot['minecraft:geometry'][0].bones[0].cubes[0].pivot, [4, 7, 10]);
+
+  // F19: entity with display_transforms omits them unless bedrock_block or opted in
+  human.display_transforms.gui = { translation: [0, 0, 0], rotation: [0, 0, 0], scale: [1, 1, 1] };
+  const entityNoDisp = compileBedrockGeometry(human);
+  assert.equal(entityNoDisp.format_version, '1.12.0');
+  assert.equal(entityNoDisp['minecraft:geometry'][0].item_display_transforms, undefined);
+  const entityOptIn = compileBedrockGeometry(human, { include_display_transforms: true });
+  assert.equal(entityOptIn.format_version, '1.21.110');
+  assert.ok(entityOptIn['minecraft:geometry'][0].item_display_transforms.gui);
+
+  // F21: applyOffset shifts in file space [-x, +y, +z]
+  const shifted = compileBedrockGeometry(human, { offset: [2, 3, 4] });
+  const sByName = new Map(shifted['minecraft:geometry'][0].bones.map((b) => [b.name, b]));
+  assert.deepEqual(sByName.get('root').pivot, [-2, 3, 4]);
+});
+
+test('v1.4: F3/F4/F14/F15 JSONC comments, deep Molang + this + math funcs, case-insensitive bones, length=0 inference, bezier baking', () => {
+  const parsed = parseJSONWithComments('// comment\n{"format_version": "1.21.0", /* block */ "a": 1, }');
+  assert.equal(parsed.a, 1);
+
+  // F4: flat 60-term sum must not blow recursion depth
+  const longSum = Array.from({ length: 60 }, (_, i) => String(i + 1)).join(' + ');
+  assert.equal(evalMolang(longSum, {}), 1830);
+  assert.equal(evalMolang('this + 5', { thisValue: 10 }), 15);
+  assert.equal(evalMolang('math.copy_sign(5, -2)', {}), -5);
+  assert.equal(evalMolang('math.inverse_lerp(10, 20, 15)', {}), 0.5);
+  assert.equal(evalMolang('math.sign(-9)', {}), -1);
+  assert.equal(evalMolang('math.triangle_wave(0, 4)', {}), 0);
+  assert.equal(evalMolang('math.triangle_wave(1, 4)', {}), 1);
+  assert.equal(evalMolang('math.triangle_wave(3, 4)', {}), -1);
+  const roll = evalMolang('math.die_roll_integer(3, 1, 6)', {});
+  assert.ok(Number.isInteger(roll) && roll >= 3 && roll <= 18);
+
+  // F14: length=0 infers max keyframe time + case-insensitive bone pose lookup
+  const [anim] = parseBedrockAnimations({
+    format_version: '1.8.0',
+    animations: {
+      'animation.test.wave': {
+        loop: true,
+        bones: { HEAD: { rotation: { '0.0': [0, 0, 0], '1.0': [20, 0, 0] } } },
+      },
+    },
+  });
+  const sampled = sampleAnimationPose(anim, 0.5, {});
+  assert.equal(sampled.pose.HEAD.rotation[0], -10);
+  const rig = createPresetProject('humanoid', 'case_rig');
+  const tris = triangulateProject(rig, sampled.pose);
+  assert.ok(tris.length > 0);
+
+  // F15: bezier keyframes warn in validator & compile as valid linear in actor_animation:1.8.0
+  rig.animations.push({
+    name: 'animation.case.bz',
+    loop: 'once',
+    length: 1,
+    bones: {
+      head: {
+        rotation_global: false,
+        channels: {
+          rotation: [
+            { time: 0, pre: [0, 0, 0], post: [0, 0, 0], interpolation: 'bezier' },
+            { time: 1, pre: [15, 0, 0], post: [15, 0, 0], interpolation: 'linear' },
+          ],
+        },
+      },
+    },
+    sound_effects: [],
+    particle_effects: [],
+    timeline: [],
+  });
+  const v = validateProject(rig);
+  assert.ok(v.issues.some((i) => i.check === 'bezier_baked'));
+  const compiledAnim = compileBedrockAnimations(rig.animations);
+  assert.equal(compiledAnim.animations['animation.case.bz'].bones.head.rotation['0.0'].lerp_mode, undefined);
+});
+
+test('v1.4: F10/F11/F12/F13/F16/F17 legacy bind_pose_rotation, reparent, mirror UV swap, texture_mesh quads, auto-prefix, validator', () => {
+  // Legacy bind_pose_rotation + object-form locator + bb_main fallback
+  const legacyParsed = parseLegacyBedrockGeometry({
+    'geometry.legacy_bind': {
+      texturewidth: 32,
+      textureheight: 32,
+      bones: [{
+        name: 'arm',
+        pivot: [4, 12, 0],
+        bind_pose_rotation: [0, 15, 0],
+        locators: { tip: { offset: [4, 4, 0], rotation: [10, 0, 0] } },
+      }],
+    },
+  });
+  assert.deepEqual(legacyParsed.bones[0].bind_pose_rotation, [0, -15, 0]);
+  assert.deepEqual(legacyParsed.locators[0].rotation, [-10, 0, 0]);
+  const legacyOut = compileLegacyBedrockGeometry(legacyParsed);
+  assert.deepEqual(legacyOut['geometry.legacy_bind'].bones[0].bind_pose_rotation, [0, 15, 0]);
+
+  // F10: update_bone rename cascades to animations + inflate cascades; remove_bone(cascade:false) reparents
+  const p = createPresetProject('humanoid', 'rig_ops');
+  applyProjectOp(p, { type: 'add_animation', name: 'walk', length: 1 }); // F16: auto-prefix
+  assert.equal(p.animations[0].name, 'animation.rig_ops.walk');
+  applyProjectOp(p, { type: 'add_animation_controller', name: 'move' });
+  assert.equal(p.animation_controllers[0].name, 'controller.animation.move');
+  applyProjectOp(p, { type: 'add_keyframe', animation: 'animation.rig_ops.walk', bone: 'head', channel: 'rotation', time: 0, value: [5, 0, 0] });
+  applyProjectOp(p, { type: 'update_bone', name: 'head', new_name: 'skull', inflate: 0.5 });
+  assert.ok(p.animations[0].bones.skull);
+  assert.equal(p.cubes.find((c) => c.bone === 'skull').inflate, 0.5);
+  applyProjectOp(p, { type: 'remove_bone', name: 'waist', cascade: false });
+  assert.equal(p.bones.find((b) => b.name === 'body').parent, 'root');
+
+  // F11: mirror preserves null_objects, texture_meshes, export=false, and flips per-face east<->west UVs
+  applyProjectOp(p, { type: 'add_null', name: 'rightAnchor', bone: 'rightArm', position: [6, 14, 0] });
+  applyProjectOp(p, { type: 'add_texture_mesh', name: 'rightBlade', bone: 'rightArm', texture_name: 'blade' });
+  const armCube = p.cubes.find((c) => c.bone === 'rightArm');
+  applyProjectOp(p, { type: 'set_cube_uv_mode', cube: armCube.name, box_uv: false }); // F12: populates faces from Box UV
+  assert.ok(armCube.faces.north.uv_size[0] > 0);
+  const origEastUv = [...armCube.faces.east.uv];
+  const origEastSize = [...armCube.faces.east.uv_size];
+  const mirrored = applyProjectOp(p, { type: 'mirror_bone', bone: 'rightArm', new_name: 'rightArm_copy_m' });
+  assert.equal(mirrored.null_objects_created, 1);
+  assert.equal(mirrored.texture_meshes_created, 1);
+  const mCube = p.cubes.find((c) => c.bone === 'rightArm_copy_m');
+  assert.deepEqual(mCube.faces.west.uv, [origEastUv[0] + origEastSize[0], origEastUv[1]]);
+  assert.deepEqual(mCube.faces.west.uv_size, [-origEastSize[0], origEastSize[1]]);
+
+  // F13: texture_meshes emit double-sided quads in triangulation
+  const trisBefore = triangulateProject({ ...p, texture_meshes: [] }).length;
+  const trisAfter = triangulateProject(p).length;
+  assert.equal(trisAfter - trisBefore, p.texture_meshes.length * 4);
+
+  // F17: same locator name on different bones is allowed; _null_ collision & orphan refs warn
+  p.locators.push({ uuid: 'l1', name: 'socket', bone: 'body', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
+  p.locators.push({ uuid: 'l2', name: 'socket', bone: 'skull', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
+  p.locators.push({ uuid: 'l3', name: '_null_rightAnchor', bone: 'rightArm', position: [0, 0, 0], rotation: [0, 0, 0], export: true });
+  p.null_objects.push({ uuid: 'n1', name: 'ghost', bone: 'missing_bone', position: [0, 0, 0], export: true });
+  const vr = validateProject(p);
+  assert.ok(!vr.issues.some((i) => i.check === 'duplicate_locator' && String(i.target).includes('socket')));
+  assert.ok(vr.issues.some((i) => i.check === 'null_locator_collision'));
+  assert.ok(vr.issues.some((i) => i.check === 'orphan_null_object'));
+});
+
+test('v1.4: F6/F7/F20/F22 multi-geo preserve, rotated per-face UV pack, sword binding, strict anim_name error, honest engine field', () => {
+  // F6: serializeProjectForPath preserves sibling geometries in a multi-geo file
+  const pA = createPresetProject('crate', 'crate_a');
+  const pB = createPresetProject('crate', 'crate_b');
+  const multi = mergeIntoBedrockFile(compileBedrockGeometry(pA), pB);
+  applyProjectOp(pA, { type: 'add_bone', name: 'lid', parent: 'root' });
+  const saved = serializeProjectForPath(pA, 'multi.geo.json', multi);
+  assert.equal(listGeometries(saved).length, 2);
+
+  // F7: rotated 90° per-face UV packs swapped footprint without clipping
+  const rotBox = createPresetProject('empty', 'rot_uv');
+  applyProjectOp(rotBox, { type: 'add_cube', name: 'bar', bone: 'root', from: [0, 0, 0], to: [2, 8, 2], box_uv: false });
+  applyProjectOp(rotBox, { type: 'set_face_uv', cube: 'bar', face: 'north', uv: [0, 0], uv_size: [2, 8], rotation: 90 });
+  const packRes = packUVAtlas(rotBox, { mode: 'per_face', padding: 1 });
+  assert.ok(packRes.texture_width >= 8);
+  const nf = rotBox.cubes[0].faces.north;
+  assert.deepEqual(nf.uv_size, [8, 2]);
+
+  // F20: sword preset has item binding
+  const sword = createPresetProject('sword', 'iron_sword');
+  assert.equal(sword.bones[0].binding, 'q.item_slot_to_bone_name(c.item_slot)');
+
+  // F20 + F22 CLI smoke: strict --anim-name fails clearly; `engine` reports node honestly
+  const eng = JSON.parse(execFileSync(process.execPath, [CLI, 'engine'], { encoding: 'utf8' }));
+  assert.equal(eng.engine, 'node');
+  assert.equal(eng.version, '1.4.0');
+  assert.equal(eng.rust_accelerator_active, false);
+  const tmpOut = join(tmpdir(), `bb-bad-anim-${Date.now()}.png`);
+  assert.throws(() => {
+    execFileSync(process.execPath, [
+      CLI, 'render',
+      join(ROOT, 'examples/guardian_bot.geo.json'),
+      '--anim', join(ROOT, 'examples/guardian_bot.animation.json'),
+      '--anim-name', 'animation.does_not_exist',
+      '-o', tmpOut,
+    ], { stdio: 'pipe' });
+  });
+});
+

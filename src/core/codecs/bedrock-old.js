@@ -51,7 +51,9 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
 
   for (const b of Array.isArray(geo.bones) ? geo.bones : []) {
     const bonePivot = Array.isArray(b.pivot) ? flipPivotX(b.pivot) : [0, 0, 0];
-    const boneRot = Array.isArray(b.rotation) ? flipRotXY(b.rotation) : [0, 0, 0];
+    const hasBindPose = Array.isArray(b.bind_pose_rotation);
+    const rawRot = Array.isArray(b.rotation) ? b.rotation : (hasBindPose ? b.bind_pose_rotation : null);
+    const boneRot = rawRot ? flipRotXY(rawRot) : [0, 0, 0];
     const bone = createBone({
       name: b.name || 'bone',
       parent: b.parent || null,
@@ -61,6 +63,9 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
       mirror_uv: b.mirror === true,
       reset: b.reset === true,
     });
+    if (hasBindPose) {
+      bone.bind_pose_rotation = flipRotXY(b.bind_pose_rotation);
+    }
     project.bones.push(bone);
 
     for (const c of Array.isArray(b.cubes) ? b.cubes : []) {
@@ -90,12 +95,20 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
     }
 
     if (b.locators && typeof b.locators === 'object') {
-      for (const [k, pos] of Object.entries(b.locators)) {
-        if (Array.isArray(pos)) {
+      for (const [k, rawLoc] of Object.entries(b.locators)) {
+        if (Array.isArray(rawLoc)) {
           project.locators.push(createLocator({
             name: k,
             bone: bone.name,
-            position: flipPivotX(pos),
+            position: flipPivotX(rawLoc),
+          }));
+        } else if (rawLoc && typeof rawLoc === 'object' && Array.isArray(rawLoc.offset)) {
+          project.locators.push(createLocator({
+            name: k,
+            bone: bone.name,
+            position: flipPivotX(rawLoc.offset),
+            rotation: Array.isArray(rawLoc.rotation) ? flipRotXY(rawLoc.rotation) : [0, 0, 0],
+            ignore_inherited_scale: Boolean(rawLoc.ignore_inherited_scale),
           }));
         }
       }
@@ -106,24 +119,36 @@ export function parseLegacyBedrockGeometry(json, opts = {}) {
 }
 
 export function compileLegacyBedrockGeometry(project, opts = {}) {
+  const exportEmptyGroups = opts.export_empty_groups !== false;
+  const knownBones = new Set(project.bones.map((b) => b.name.toLowerCase()));
   const cubesByBone = new Map();
+  let needsBbMain = false;
   for (const c of project.cubes) {
     if (c.export === false) continue;
-    const key = (c.bone || 'bb_main').toLowerCase();
+    const rawKey = (c.bone || '').toLowerCase();
+    const key = rawKey && knownBones.has(rawKey) ? rawKey : 'bb_main';
+    if (key === 'bb_main' && !knownBones.has('bb_main')) needsBbMain = true;
     if (!cubesByBone.has(key)) cubesByBone.set(key, []);
     cubesByBone.get(key).push(c);
   }
   const locatorsByBone = new Map();
   for (const l of project.locators) {
     if (l.export === false) continue;
-    const key = (l.bone || 'bb_main').toLowerCase();
+    const rawKey = (l.bone || '').toLowerCase();
+    const key = rawKey && knownBones.has(rawKey) ? rawKey : 'bb_main';
+    if (key === 'bb_main' && !knownBones.has('bb_main')) needsBbMain = true;
     if (!locatorsByBone.has(key)) locatorsByBone.set(key, []);
     locatorsByBone.get(key).push(l);
   }
 
+  const allBones = [...project.bones];
+  if (needsBbMain) {
+    allBones.unshift(createBone({ name: 'bb_main' }));
+  }
+
   const hasExportableDescendants = new Set();
-  const byName = new Map(project.bones.map((b) => [b.name.toLowerCase(), b]));
-  for (const g of project.bones) {
+  const byName = new Map(allBones.map((b) => [b.name.toLowerCase(), b]));
+  for (const g of allBones) {
     const key = g.name.toLowerCase();
     const hasOwn = (cubesByBone.get(key)?.length || 0) > 0 || (locatorsByBone.get(key)?.length || 0) > 0;
     if (hasOwn && g.export !== false) {
@@ -138,16 +163,21 @@ export function compileLegacyBedrockGeometry(project, opts = {}) {
   }
 
   const bones = [];
-  for (const g of project.bones) {
+  for (const g of allBones) {
     const key = g.name.toLowerCase();
+    if (g.export === false && !hasExportableDescendants.has(key)) continue;
     const bCubes = cubesByBone.get(key) || [];
     const bLocs = locatorsByBone.get(key) || [];
-    if (!opts.export_empty_groups && !hasExportableDescendants.has(key)) continue;
+    if (!exportEmptyGroups && !hasExportableDescendants.has(key)) continue;
 
     const boneObj = { name: g.name };
     if (g.parent) boneObj.parent = g.parent;
     boneObj.pivot = flipPivotX(g.origin);
-    if (!v3AllEqual(g.rotation, 0)) boneObj.rotation = flipRotXY(g.rotation);
+    if (Array.isArray(g.bind_pose_rotation) && !v3AllEqual(g.bind_pose_rotation, 0)) {
+      boneObj.bind_pose_rotation = flipRotXY(g.bind_pose_rotation);
+    } else if (!v3AllEqual(g.rotation, 0)) {
+      boneObj.rotation = flipRotXY(g.rotation);
+    }
     if (g.reset) boneObj.reset = true;
     if (g.mirror_uv) boneObj.mirror = true;
     if (g.material) boneObj.material = g.material;

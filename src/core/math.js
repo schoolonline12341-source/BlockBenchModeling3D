@@ -283,6 +283,12 @@ export function computeBoneWorldMatrices(project, poseMap = null) {
   for (const bone of project.bones) {
     byName.set(bone.name.toLowerCase(), bone);
   }
+  const poseByLower = new Map();
+  if (poseMap && typeof poseMap === 'object') {
+    for (const [pk, pv] of Object.entries(poseMap)) {
+      poseByLower.set(pk.toLowerCase(), pv);
+    }
+  }
   const cache = new Map();
   const visiting = new Set();
 
@@ -292,7 +298,7 @@ export function computeBoneWorldMatrices(project, poseMap = null) {
     if (visiting.has(key)) return m4Identity();
     visiting.add(key);
 
-    const pose = poseMap?.[bone.name] || poseMap?.[key];
+    const pose = poseMap?.[bone.name] || poseByLower.get(key);
     const rot = pose?.rotation
       ? v3Add(bone.rotation, pose.rotation)
       : bone.rotation;

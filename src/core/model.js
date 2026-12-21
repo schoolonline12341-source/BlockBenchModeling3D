@@ -181,11 +181,10 @@ export function createBoundingBox(opts = {}) {
  * Determine minimum Bedrock geometry format_version required by features used in project.
  * Mirrors Blockbench's exact escalation chain: 1.12.0 -> 1.16.0 -> 1.21.0 -> 1.21.110.
  */
-export function detectFormatVersion(project) {
-  if (project.format === 'bedrock_block' || Object.keys(project.display_transforms || {}).length > 0) {
-    if (Object.keys(project.display_transforms || {}).length > 0) {
-      return '1.21.110';
-    }
+export function detectFormatVersion(project, opts = {}) {
+  const includeDisplay = project.format === 'bedrock_block' || Boolean(opts.include_display_transforms);
+  if (includeDisplay && Object.keys(project.display_transforms || {}).length > 0) {
+    return '1.21.110';
   }
   for (const cube of project.cubes) {
     if (cube.box_uv || cube.export === false) continue;

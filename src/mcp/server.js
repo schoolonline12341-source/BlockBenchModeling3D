@@ -30,7 +30,8 @@ import {
   serializeProjectForPath,
 } from '../core/ops.js';
 import { describeCubeUVMap, inspectTexture, loadTextureFromFile, runPaintPipeline } from '../core/painter.js';
-import { decodePNG } from '../core/png.js';
+import { decodePNG, encodePNG } from '../core/png.js';
+import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
@@ -170,6 +171,8 @@ const TOOLS = [
         model: { type: 'object' },
         mode: { type: 'string', enum: ['box_uv', 'per_face'] },
         padding: { type: 'number' },
+        texture_path: { type: 'string' },
+        texture_output_path: { type: 'string' },
         output_path: { type: 'string' },
       },
     },
@@ -400,13 +403,18 @@ function listWorkspaceFiles(root, dir = root, depth = 0, out = []) {
   return out;
 }
 
-function loadModel(args, workspaceRoot) {
-  if (args.model) return parseAnyBedrockJSON(args.model);
+function loadModelRaw(args, workspaceRoot) {
+  if (args.model) return { raw: args.model, project: parseAnyBedrockJSON(args.model) };
   if (args.path) {
     const full = resolveJailedPath(workspaceRoot, args.path, { mustBeFile: true });
-    return parseAnyBedrockJSON(JSON.parse(readFileSync(full, 'utf8')));
+    const raw = parseJSONWithComments(readFileSync(full, 'utf8'));
+    return { raw, project: parseAnyBedrockJSON(raw) };
   }
   throw new Error('Provide either `model` JSON object or jailed workspace `path`.');
+}
+
+function loadModel(args, workspaceRoot) {
+  return loadModelRaw(args, workspaceRoot).project;
 }
 
 function wrapResult(data, pngBuffer = null) {
@@ -521,11 +529,11 @@ function callTool(name, args, workspaceRoot) {
       return wrapResult({ summary: getProjectSummary(project), validation: validateProject(project) });
     }
     case 'bedrock_edit': {
-      const project = loadModel(args, workspaceRoot);
+      const { raw: existingRaw, project } = loadModelRaw(args, workspaceRoot);
       const results = (args.ops || []).map((op) => applyProjectOp(project, op));
       if (args.pack_uv) packUVAtlas(project);
       const outPath = args.output_path || args.path || '';
-      const compiled = serializeProjectForPath(project, outPath);
+      const compiled = serializeProjectForPath(project, outPath, existingRaw);
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
       return wrapResult({
         saved: args.output_path || null,
@@ -537,11 +545,18 @@ function callTool(name, args, workspaceRoot) {
       });
     }
     case 'bedrock_pack_uv': {
-      const project = loadModel(args, workspaceRoot);
-      const atlas = packUVAtlas(project, { mode: args.mode, padding: args.padding });
-      const compiled = serializeProjectForPath(project, args.output_path || args.path || '');
+      const { raw: existingRaw, project } = loadModelRaw(args, workspaceRoot);
+      const srcTex = args.texture_path
+        ? loadTextureFromFile(resolveJailedPath(workspaceRoot, args.texture_path, { mustBeFile: true }))
+        : null;
+      const atlas = packUVAtlas(project, { mode: args.mode, padding: args.padding, ...(srcTex ? { texture: srcTex } : {}) });
+      if (atlas.texture && args.texture_output_path) {
+        writeJailed(workspaceRoot, args.texture_output_path, encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba));
+      }
+      const { texture: _dropped, ...atlasSummary } = atlas;
+      const compiled = serializeProjectForPath(project, args.output_path || args.path || '', existingRaw);
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
-      return wrapResult({ atlas, saved: args.output_path || null, geometry: compiled });
+      return wrapResult({ atlas: atlasSummary, saved: args.output_path || null, texture_saved: args.texture_output_path || null, geometry: compiled });
     }
     case 'bedrock_paint_texture': {
       const project = loadModel(args, workspaceRoot);
@@ -590,7 +605,7 @@ function callTool(name, args, workspaceRoot) {
       else if (args.path) {
         const full = resolveJailedPath(workspaceRoot, args.path);
         if (existsSync(full)) {
-          const raw = JSON.parse(readFileSync(full, 'utf8'));
+          const raw = parseJSONWithComments(readFileSync(full, 'utf8'));
           if (args.path.toLowerCase().endsWith('.bbmodel')) {
             targetProj = parseAnyBedrockJSON(raw);
             anims = targetProj.animations || [];
@@ -624,7 +639,7 @@ function callTool(name, args, workspaceRoot) {
       else if (args.path) {
         const full = resolveJailedPath(workspaceRoot, args.path);
         if (existsSync(full)) {
-          const raw = JSON.parse(readFileSync(full, 'utf8'));
+          const raw = parseJSONWithComments(readFileSync(full, 'utf8'));
           if (args.path.toLowerCase().endsWith('.bbmodel')) {
             targetProj = parseAnyBedrockJSON(raw);
             ctrls = targetProj.animation_controllers || [];
@@ -654,7 +669,7 @@ function callTool(name, args, workspaceRoot) {
     case 'bedrock_animate_sample': {
       const animProj = args.animations
         ? parseAnyBedrockJSON(args.animations)
-        : parseAnyBedrockJSON(JSON.parse(readFileSync(resolveJailedPath(workspaceRoot, args.path, { mustBeFile: true }), 'utf8')));
+        : parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.path, { mustBeFile: true }), 'utf8')));
       const anim = animProj.animations.find((a) => a.name === args.name) || animProj.animations[0];
       if (!anim) throw new Error('Animation not found');
       return wrapResult({ animation: anim.name, ...sampleAnimationPose(anim, Number(args.time) || 0, args.env || {}) });
@@ -720,11 +735,19 @@ function callTool(name, args, workspaceRoot) {
         : (embeddedPng ? decodePNG(embeddedPng) : null);
       let pose = null;
       if (args.anim_path) {
-        const animProj = parseAnyBedrockJSON(JSON.parse(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')));
-        const anim = animProj.animations.find((a) => a.name === args.anim_name) || animProj.animations[0];
+        const animProj = parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')));
+        const anim = args.anim_name
+          ? animProj.animations.find((a) => a.name === args.anim_name)
+          : animProj.animations[0];
+        if (args.anim_name && !anim) {
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+        }
         if (anim) pose = sampleAnimationPose(anim, Number(args.time ?? 0), args.env || {}).pose;
-      } else if (args.anim_name && project.animations?.length) {
-        const anim = project.animations.find((a) => a.name === args.anim_name) || project.animations[0];
+      } else if (args.anim_name) {
+        const anim = (project.animations || []).find((a) => a.name === args.anim_name);
+        if (!anim) {
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}`);
+        }
         pose = sampleAnimationPose(anim, Number(args.time ?? 0), args.env || {}).pose;
       }
       const rendered = renderProjectPNG(project, {
@@ -752,9 +775,14 @@ function callTool(name, args, workspaceRoot) {
       let frames = [];
       if (args.anim_path || (args.anim_name && project.animations?.length)) {
         const animProj = args.anim_path
-          ? parseAnyBedrockJSON(JSON.parse(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')))
+          ? parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.anim_path, { mustBeFile: true }), 'utf8')))
           : project;
-        const anim = animProj.animations.find((a) => a.name === args.anim_name) || animProj.animations[0];
+        const anim = args.anim_name
+          ? animProj.animations.find((a) => a.name === args.anim_name)
+          : animProj.animations[0];
+        if (args.anim_name && !anim) {
+          throw new Error(`Animation '${args.anim_name}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+        }
         if (!anim) throw new Error('Animation not found');
         const count = Math.max(2, Math.min(16, Number(args.frames ?? 6)));
         const duration = Number(args.duration ?? (anim.length > 0 ? anim.length : 1));
@@ -792,8 +820,8 @@ function callTool(name, args, workspaceRoot) {
       });
     }
     case 'bedrock_diff': {
-      const a = parseAnyBedrockJSON(JSON.parse(readFileSync(resolveJailedPath(workspaceRoot, args.a_path, { mustBeFile: true }), 'utf8')));
-      const b = parseAnyBedrockJSON(JSON.parse(readFileSync(resolveJailedPath(workspaceRoot, args.b_path, { mustBeFile: true }), 'utf8')));
+      const a = parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.a_path, { mustBeFile: true }), 'utf8')));
+      const b = parseAnyBedrockJSON(parseJSONWithComments(readFileSync(resolveJailedPath(workspaceRoot, args.b_path, { mustBeFile: true }), 'utf8')));
       return wrapResult(diffProjects(a, b));
     }
     default:
@@ -832,7 +860,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.3.0',
+              version: '1.4.0',
               engine: isRustAcceleratorAvailable() ? 'node+rust' : 'node',
             },
           },

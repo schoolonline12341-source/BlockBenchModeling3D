@@ -7,7 +7,7 @@
 const DEG2RAD = Math.PI / 180;
 const RAD2DEG = 180 / Math.PI;
 const MAX_TOKENS = 2048;
-const MAX_DEPTH = 48;
+const MAX_DEPTH = 96;
 const MAX_STEPS = 4096;
 
 function tokenize(source) {
@@ -143,7 +143,7 @@ export function parseMolang(source) {
       next();
       return { type: 'return', expr: parseAssign(depth + 1) };
     }
-    return parseAssign(depth + 1);
+    return parseAssign(depth);
   }
 
   function parseAssign(depth) {
@@ -152,12 +152,12 @@ export function parseMolang(source) {
       next(); // '='
       return { type: 'assign', name, expr: parseAssign(depth + 1) };
     }
-    return parseTernary(depth + 1);
+    return parseTernary(depth);
   }
 
   function parseTernary(depth) {
     if (depth > MAX_DEPTH) throw new Error('Molang recursion depth exceeded');
-    const cond = parseNullish(depth + 1);
+    const cond = parseNullish(depth);
     if (matchOp('?')) {
       const consequent = parseTernary(depth + 1);
       if (matchOp(':')) {
@@ -170,61 +170,61 @@ export function parseMolang(source) {
   }
 
   function parseNullish(depth) {
-    let left = parseOr(depth + 1);
+    let left = parseOr(depth);
     while (matchOp('??')) {
-      left = { type: 'binary', op: '??', left, right: parseOr(depth + 1) };
+      left = { type: 'binary', op: '??', left, right: parseOr(depth) };
     }
     return left;
   }
 
   function parseOr(depth) {
-    let left = parseAnd(depth + 1);
+    let left = parseAnd(depth);
     while (matchOp('||')) {
-      left = { type: 'binary', op: '||', left, right: parseAnd(depth + 1) };
+      left = { type: 'binary', op: '||', left, right: parseAnd(depth) };
     }
     return left;
   }
 
   function parseAnd(depth) {
-    let left = parseEquality(depth + 1);
+    let left = parseEquality(depth);
     while (matchOp('&&')) {
-      left = { type: 'binary', op: '&&', left, right: parseEquality(depth + 1) };
+      left = { type: 'binary', op: '&&', left, right: parseEquality(depth) };
     }
     return left;
   }
 
   function parseEquality(depth) {
-    let left = parseRelational(depth + 1);
+    let left = parseRelational(depth);
     while (peek().type === 'op' && (peek().value === '==' || peek().value === '!=')) {
       const op = next().value;
-      left = { type: 'binary', op, left, right: parseRelational(depth + 1) };
+      left = { type: 'binary', op, left, right: parseRelational(depth) };
     }
     return left;
   }
 
   function parseRelational(depth) {
-    let left = parseAdditive(depth + 1);
+    let left = parseAdditive(depth);
     while (peek().type === 'op' && ['<', '<=', '>', '>='].includes(peek().value)) {
       const op = next().value;
-      left = { type: 'binary', op, left, right: parseAdditive(depth + 1) };
+      left = { type: 'binary', op, left, right: parseAdditive(depth) };
     }
     return left;
   }
 
   function parseAdditive(depth) {
-    let left = parseMultiplicative(depth + 1);
+    let left = parseMultiplicative(depth);
     while (peek().type === 'op' && (peek().value === '+' || peek().value === '-')) {
       const op = next().value;
-      left = { type: 'binary', op, left, right: parseMultiplicative(depth + 1) };
+      left = { type: 'binary', op, left, right: parseMultiplicative(depth) };
     }
     return left;
   }
 
   function parseMultiplicative(depth) {
-    let left = parseUnary(depth + 1);
+    let left = parseUnary(depth);
     while (peek().type === 'op' && (peek().value === '*' || peek().value === '/' || peek().value === '%')) {
       const op = next().value;
-      left = { type: 'binary', op, left, right: parseUnary(depth + 1) };
+      left = { type: 'binary', op, left, right: parseUnary(depth) };
     }
     return left;
   }
@@ -235,7 +235,7 @@ export function parseMolang(source) {
       const op = next().value;
       return { type: 'unary', op, expr: parseUnary(depth + 1) };
     }
-    return parsePrimary(depth + 1);
+    return parsePrimary(depth);
   }
 
   function parsePrimary(depth) {
@@ -293,6 +293,7 @@ const MATH_FUNCS = {
   'math.atan2': ([y = 0, x = 0]) => Math.atan2(y, x) * RAD2DEG,
   'math.ceil': ([a = 0]) => Math.ceil(a),
   'math.clamp': ([v = 0, lo = 0, hi = 1]) => Math.max(lo, Math.min(hi, v)),
+  'math.copy_sign': ([a = 0, b = 1]) => (b < 0 ? -Math.abs(a) : Math.abs(a)),
   'math.cos': ([deg = 0]) => Math.cos(deg * DEG2RAD),
   'math.die_roll': ([num = 1, lo = 0, hi = 1], ctx) => {
     let sum = 0;
@@ -300,9 +301,16 @@ const MATH_FUNCS = {
     for (let i = 0; i < count; i++) sum += lo + ctx.rand() * (hi - lo);
     return sum;
   },
+  'math.die_roll_integer': ([num = 1, lo = 0, hi = 1], ctx) => {
+    let sum = 0;
+    const count = Math.min(100, Math.max(0, Math.floor(num)));
+    for (let i = 0; i < count; i++) sum += Math.floor(lo + ctx.rand() * (hi - lo + 1));
+    return sum;
+  },
   'math.exp': ([a = 0]) => Math.exp(a),
   'math.floor': ([a = 0]) => Math.floor(a),
   'math.hermite_blend': ([t = 0]) => 3 * t * t - 2 * t * t * t,
+  'math.inverse_lerp': ([a = 0, b = 1, v = 0]) => (b === a ? 0 : (v - a) / (b - a)),
   'math.lerp': ([a = 0, b = 0, t = 0]) => a + (b - a) * t,
   'math.lerprotate': ([a = 0, b = 0, t = 0]) => {
     const diff = ((((b - a) % 360) + 540) % 360) - 180;
@@ -318,9 +326,15 @@ const MATH_FUNCS = {
   'math.random': ([lo = 0, hi = 1], ctx) => lo + ctx.rand() * (hi - lo),
   'math.random_integer': ([lo = 0, hi = 1], ctx) => Math.floor(lo + ctx.rand() * (hi - lo + 1)),
   'math.round': ([a = 0]) => Math.round(a),
+  'math.sign': ([a = 0]) => (a > 0 ? 1 : (a < 0 ? -1 : 0)),
   'math.sin': ([deg = 0]) => Math.sin(deg * DEG2RAD),
   'math.sqrt': ([a = 0]) => (a >= 0 ? Math.sqrt(a) : 0),
   'math.tan': ([deg = 0]) => Math.tan(deg * DEG2RAD),
+  'math.triangle_wave': ([x = 0, wavelength = 1]) => {
+    const w = wavelength || 1;
+    const p = ((((x / w) + 0.75) % 1) + 1) % 1;
+    return Math.abs(p - 0.5) * 4 - 1;
+  },
   'math.trunc': ([a = 0]) => Math.trunc(a),
 };
 
@@ -370,6 +384,7 @@ export function evalMolang(expr, env = {}) {
 
   function getSymbol(name) {
     if (name === 'math.pi') return Math.PI;
+    if (name === 'this') return env.this ?? env.thisValue ?? 0;
     const dot = name.indexOf('.');
     if (dot === -1) return 0;
     const ns = name.slice(0, dot);

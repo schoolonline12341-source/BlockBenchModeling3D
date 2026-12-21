@@ -26,6 +26,7 @@ import {
 } from '../core/ops.js';
 import { describeCubeUVMap, inspectTexture, runPaintPipeline } from '../core/painter.js';
 import { decodePNG } from '../core/png.js';
+import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
@@ -84,8 +85,10 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.3.0',
-      engine: isRustAcceleratorAvailable() ? 'node+rust' : 'node',
+      version: '1.4.0',
+      engine: 'node',
+      rust_accelerator_active: false,
+      rust_binary_present: isRustAcceleratorAvailable(),
       auth_required: authEnabled,
     });
     return;
@@ -94,10 +97,12 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.3.0',
+      version: '1.4.0',
+      engine: 'node',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png'],
-      rust_accelerator: isRustAcceleratorAvailable(),
+      rust_accelerator_active: false,
+      rust_binary_present: isRustAcceleratorAvailable(),
       presets: ['empty', 'humanoid', 'block', 'crate', 'sword'],
     });
     return;
@@ -156,7 +161,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       });
       return;
     }
-    const raw = JSON.parse(readFileSync(full, 'utf8'));
+    const raw = parseJSONWithComments(readFileSync(full, 'utf8'));
     if (ext === '.gltf') {
       sendJSON(200, { path: rel, raw });
       return;
@@ -354,14 +359,24 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const embeddedPng = extractEmbeddedTexturePNG(project);
     const tex = loadOptionalTexture(body, workspaceRoot)?.decoded || (embeddedPng ? decodePNG(embeddedPng) : null);
     let pose = body?.pose || null;
-    if (!pose && body?.animation && body?.animation_name) {
+    if (!pose && body?.animation) {
       const animProject = parseAnyBedrockJSON(body.animation);
-      const anim = animProject.animations.find((a) => a.name === body.animation_name) || animProject.animations[0];
+      const anim = body.animation_name
+        ? animProject.animations.find((a) => a.name === body.animation_name)
+        : animProject.animations[0];
+      if (body.animation_name && !anim) {
+        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${animProject.animations.map((a) => a.name).join(', ')}` });
+        return;
+      }
       if (anim) {
         pose = sampleAnimationPose(anim, Number(body?.time ?? 0), body?.env || {}).pose;
       }
-    } else if (!pose && body?.animation_name && project.animations?.length) {
-      const anim = project.animations.find((a) => a.name === body.animation_name) || project.animations[0];
+    } else if (!pose && body?.animation_name) {
+      const anim = (project.animations || []).find((a) => a.name === body.animation_name);
+      if (!anim) {
+        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}` });
+        return;
+      }
       pose = sampleAnimationPose(anim, Number(body?.time ?? 0), body?.env || {}).pose;
     }
     const rendered = renderProjectPNG(project, {
@@ -399,7 +414,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     let frames = [];
     if (body?.animation || (body?.animation_name && project.animations?.length)) {
       const animProject = body?.animation ? parseAnyBedrockJSON(body.animation) : project;
-      const anim = animProject.animations.find((a) => a.name === body?.animation_name) || animProject.animations[0];
+      const anim = body?.animation_name
+        ? animProject.animations.find((a) => a.name === body.animation_name)
+        : animProject.animations[0];
+      if (body?.animation_name && !anim) {
+        sendJSON(400, { error: `Animation '${body.animation_name}' not found. Available: ${animProject.animations.map((a) => a.name).join(', ')}` });
+        return;
+      }
       if (anim) {
         const count = Math.max(2, Math.min(16, Number(body?.frames ?? 6)));
         const duration = Number(body?.duration ?? (anim.length > 0 ? anim.length : 1));

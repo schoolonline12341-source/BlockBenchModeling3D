@@ -2,7 +2,7 @@
 
 A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https://github.com/JannisX11/blockbench) (`web.blockbench.net`), built using [REA](https://github.com/morluto/rea) static application analysis and the [Craft Anything](https://github.com/storytold/craft-anything) clean-room methodology.
 
-- **Headless engine + CLI** (`bedrock-bb`) with **zero runtime npm dependencies** (Node.js ≥ 22)
+- **Headless engine + CLI** (`bedrock-bb`) with **zero runtime npm dependencies** (Node.js ≥ 20)
 - **Secured HTTP server** defaulting to `127.0.0.1:8080`, with hardened `0.0.0.0:8080` support (mandatory auth, Host allowlist, strict CORS, rate limiting, CSRF guard, `realpath` path jail)
 - **Built-in lightweight preview UI** at `/` (uses relative URLs only, works behind reverse proxies and iframes)
 - **JSON-RPC 2.0 stdio MCP server** (`bedrock-bb mcp`) for coding agents
@@ -10,7 +10,7 @@ A clean-room, **Bedrock Model-only** headless recreation of [Blockbench](https:/
 
 > **Honest environment notes:**
 > 1. `web.blockbench.net` is outside the sandbox egress allowlist, so the upstream source (`github.com/JannisX11/blockbench`) was studied with `rea-agents` instead.
-> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) so it builds offline, **but it was not compiled or tested in that sandbox**. The Node.js 22 engine (`v1.3.0`), CLI, secured HTTP API, MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), UV-aware pixel-art painter, procedural 3D shape builders, pixel-preserving UV atlas repacking, depth-tested locator crosshairs (`--locators-xray` opt-in), contact-sheet software 3D renderer, full-fidelity `.bbmodel` persistence (including Blockbench v5.0 `groups[]` import, named cubes, embedded PNG textures, animations, controllers, texture meshes, bounding boxes), and all **26 tests** ran and passed end-to-end.
+> 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) so it builds offline, **but it was not compiled or tested in that sandbox**. The Node.js engine (`v1.4.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API, MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), JSONC-safe file loading (`//`, `/* */`, trailing commas), UV-aware pixel-art painter, procedural 3D shape builders, pixel-preserving UV atlas repacking (with rotated `per_face` footprints and `--texture`/`--texture-out` remapping), depth-tested locator crosshairs (`--locators-xray` opt-in), double-sided `texture_meshes` rendering/export, contact-sheet software 3D renderer, full-fidelity `.bbmodel` persistence (including Blockbench v5.0 `groups[]` import, named cubes, embedded PNG textures, animations, controllers, texture meshes, bounding boxes), and all **30 tests** ran and passed end-to-end.
 > 3. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Supported Bedrock Formats

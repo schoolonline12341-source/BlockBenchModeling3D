@@ -185,7 +185,11 @@ export function packUVAtlas(project, opts = {}) {
       for (const [faceName, [fw, fh]] of Object.entries(faceDims)) {
         const f = cube.faces?.[faceName];
         if (!f || f.enabled === false || fw <= 0 || fh <= 0) continue;
-        items.push({ kind: 'face', cube, faceName, w: fw + padding, h: fh + padding, rawW: fw, rawH: fh });
+        const rot = ((Number(f.rotation) || 0) % 360 + 360) % 360;
+        const swapped = rot === 90 || rot === 270;
+        const packW = swapped ? fh : fw;
+        const packH = swapped ? fw : fh;
+        items.push({ kind: 'face', cube, faceName, w: packW + padding, h: packH + padding, rawW: packW, rawH: packH, origW: fw, origH: fh, swapped });
       }
     }
   }

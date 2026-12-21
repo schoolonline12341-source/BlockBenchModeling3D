@@ -260,18 +260,60 @@ export function validateProject(project, opts = {}) {
     }
   }
 
-  // Locators duplicate check
+  // Locators duplicate check (scoped per bone — two bones may legitimately share a locator name) + missing bone & `_null_` collisions
   const seenLocs = new Map();
-  for (const loc of project.locators || []) {
-    seenLocs.set(loc.name, (seenLocs.get(loc.name) || 0) + 1);
+  const nullsByBoneKey = new Map();
+  for (const nul of project.null_objects || []) {
+    const bk = (nul.bone || 'bb_main').toLowerCase();
+    if (nul.bone && !boneMap.has(nul.bone.toLowerCase())) {
+      issues.push({
+        check: 'orphan_null_object',
+        severity: 'warning',
+        target: nul.name,
+        message: `Null object '${nul.name}' references missing bone '${nul.bone}'.`,
+      });
+    }
+    if (!nullsByBoneKey.has(bk)) nullsByBoneKey.set(bk, new Set());
+    nullsByBoneKey.get(bk).add(nul.name);
   }
-  for (const [name, cnt] of seenLocs) {
+  for (const tm of project.texture_meshes || []) {
+    if (tm.bone && !boneMap.has(tm.bone.toLowerCase())) {
+      issues.push({
+        check: 'orphan_texture_mesh',
+        severity: 'warning',
+        target: tm.name || tm.texture_name,
+        message: `Texture mesh '${tm.name || tm.texture_name}' references missing bone '${tm.bone}'.`,
+      });
+    }
+  }
+  for (const loc of project.locators || []) {
+    if (loc.bone && !boneMap.has(loc.bone.toLowerCase())) {
+      issues.push({
+        check: 'orphan_locator',
+        severity: 'warning',
+        target: loc.name,
+        message: `Locator '${loc.name}' references missing bone '${loc.bone}'.`,
+      });
+    }
+    const bk = (loc.bone || 'bb_main').toLowerCase();
+    if (loc.name.startsWith('_null_') && nullsByBoneKey.get(bk)?.has(loc.name.slice(6))) {
+      issues.push({
+        check: 'null_locator_collision',
+        severity: 'warning',
+        target: loc.name,
+        message: `Locator '${loc.name}' collides with null object '${loc.name.slice(6)}' on bone '${loc.bone || 'bb_main'}'.`,
+      });
+    }
+    const key = `${bk}:${loc.name}`;
+    seenLocs.set(key, (seenLocs.get(key) || 0) + 1);
+  }
+  for (const [key, cnt] of seenLocs) {
     if (cnt > 1) {
       issues.push({
         check: 'duplicate_locator',
         severity: 'warning',
-        target: name,
-        message: `Duplicate locator name '${name}' (${cnt} occurrences).`,
+        target: key,
+        message: `Duplicate locator '${key}' on the same bone (${cnt} occurrences).`,
       });
     }
   }
@@ -318,6 +360,14 @@ export function validateProject(project, opts = {}) {
   // Animations: Molang syntax & catmullrom endpoints
   const isStandaloneAnim = project.meta?.standalone === 'animations';
   for (const anim of project.animations || []) {
+    if (anim.name && !anim.name.startsWith('animation.')) {
+      issues.push({
+        check: 'animation_identifier',
+        severity: 'warning',
+        target: anim.name,
+        message: `Animation '${anim.name}' should use the Bedrock 'animation.<identifier>' prefix.`,
+      });
+    }
     for (const field of ['anim_time_update', 'blend_weight', 'start_delay', 'loop_delay']) {
       if (typeof anim[field] === 'string' && anim[field].trim()) {
         const res = validateMolang(anim[field]);
@@ -341,6 +391,14 @@ export function validateProject(project, opts = {}) {
         });
       }
       for (const [ch, kfs] of Object.entries(b.channels || {})) {
+        if (kfs.some((k) => k.interpolation === 'bezier')) {
+          issues.push({
+            check: 'bezier_baked',
+            severity: 'warning',
+            target: `${anim.name}.${bName}.${ch}`,
+            message: `Bezier keyframes on '${bName}.${ch}' are not valid in Bedrock actor_animation:1.8.0 and will be compiled as linear.`,
+          });
+        }
         if (kfs.some((k) => k.interpolation === 'catmullrom')) {
           if (kfs.length < 3) {
             issues.push({
@@ -421,6 +479,14 @@ export function validateProject(project, opts = {}) {
 
   // Animation controllers: state graph & Molang validation
   for (const ctrl of project.animation_controllers || []) {
+    if (ctrl.name && !ctrl.name.startsWith('controller.animation.')) {
+      issues.push({
+        check: 'controller_identifier',
+        severity: 'warning',
+        target: ctrl.name,
+        message: `Animation controller '${ctrl.name}' should use the Bedrock 'controller.animation.<identifier>' prefix.`,
+      });
+    }
     const stateNames = new Set((ctrl.states || []).map((s) => s.name));
     if (ctrl.initial_state && stateNames.size > 0 && !stateNames.has(ctrl.initial_state)) {
       issues.push({

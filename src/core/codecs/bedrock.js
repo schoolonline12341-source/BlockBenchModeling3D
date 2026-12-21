@@ -138,7 +138,7 @@ export function parseBedrockGeometry(json, opts = {}) {
         ];
         const pivot = Array.isArray(c.pivot)
           ? flipPivotX(c.pivot)
-          : bonePivot.slice();
+          : [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2, (from[2] + to[2]) / 2];
         const rot = Array.isArray(c.rotation) ? flipRotXY(c.rotation) : [0, 0, 0];
 
         let boxUv = true;
@@ -357,7 +357,7 @@ function applyOffset(bones, offset) {
  * Compile an internal Project to modern Bedrock geometry JSON object.
  */
 export function compileBedrockGeometry(project, opts = {}) {
-  const exportEmptyGroups = Boolean(opts.export_empty_groups);
+  const exportEmptyGroups = opts.export_empty_groups !== false;
   const bones = [];
 
   // Group children by bone name
@@ -495,7 +495,7 @@ export function compileBedrockGeometry(project, opts = {}) {
   }
 
   if (Array.isArray(opts.offset) && !v3AllEqual(opts.offset, 0)) {
-    applyOffset(bones, [opts.offset[0], -opts.offset[1], -opts.offset[2]]);
+    applyOffset(bones, [-opts.offset[0], opts.offset[1], opts.offset[2]]);
   }
 
   const description = {
@@ -515,12 +515,13 @@ export function compileBedrockGeometry(project, opts = {}) {
   if (bones.length > 0) {
     entityModel.bones = bones;
   }
-  if (project.display_transforms && Object.keys(project.display_transforms).length > 0) {
+  const includeDisplay = project.format === 'bedrock_block' || Boolean(opts.include_display_transforms);
+  if (includeDisplay && project.display_transforms && Object.keys(project.display_transforms).length > 0) {
     entityModel.item_display_transforms = structuredClone(project.display_transforms);
   }
 
   return {
-    format_version: opts.format_version || detectFormatVersion(project),
+    format_version: opts.format_version || detectFormatVersion(project, { include_display_transforms: includeDisplay }),
     'minecraft:geometry': [entityModel],
   };
 }

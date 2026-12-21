@@ -6,6 +6,9 @@
 import {
   computeBoneWorldMatrices,
   computeCubeWorldMatrix,
+  m4FromPivotTransform,
+  m4Identity,
+  m4Mul,
   m4TransformDir,
   m4TransformPoint,
   roundNum,
@@ -108,6 +111,53 @@ export function triangulateProject(project, opts = {}) {
           normal: worldNormal,
         });
       }
+    }
+  }
+
+  // Emit double-sided textured quads for Bedrock `texture_meshes` so items like spear/bow/crossbow render visibly
+  for (const tm of project.texture_meshes || []) {
+    if (tm.export === false) continue;
+    const boneMat = (tm.bone ? boneMats.get(tm.bone.toLowerCase()) : null) || m4Identity();
+    const scale = Array.isArray(tm.scale) ? tm.scale : [1, 1, 1];
+    const lp = Array.isArray(tm.local_pivot) ? tm.local_pivot : [0, 0, 0];
+    const halfW = (project.texture_width || 16) * 0.5;
+    const height = project.texture_height || 16;
+    const ox = tm.origin?.[0] || 0;
+    const oy = tm.origin?.[1] || 0;
+    const oz = tm.origin?.[2] || 0;
+    const localMat = m4FromPivotTransform(
+      [ox + lp[0], oy + lp[1], oz + lp[2]],
+      tm.rotation || [0, 0, 0],
+      scale,
+      [0, 0, 0],
+    );
+    const worldMat = m4Mul(boneMat, localMat);
+    const corners = [
+      [ox - halfW, oy + height, oz],
+      [ox + halfW, oy + height, oz],
+      [ox + halfW, oy, oz],
+      [ox - halfW, oy, oz],
+    ].map((p) => m4TransformPoint(worldMat, p));
+    const quadUvs = [[0, 0], [1, 0], [1, 1], [0, 1]];
+    const nFront = v3Norm(m4TransformDir(worldMat, [0, 0, 1]));
+    const nBack = v3Norm(m4TransformDir(worldMat, [0, 0, -1]));
+    for (const [ia, ib, ic] of [[0, 1, 2], [0, 2, 3]]) {
+      triangles.push({
+        cube: tm.name || tm.texture_name || 'texture_mesh',
+        bone: tm.bone || 'bb_main',
+        face: 'south',
+        positions: [corners[ia], corners[ib], corners[ic]],
+        uvs: [quadUvs[ia], quadUvs[ib], quadUvs[ic]],
+        normal: nFront,
+      });
+      triangles.push({
+        cube: tm.name || tm.texture_name || 'texture_mesh',
+        bone: tm.bone || 'bb_main',
+        face: 'north',
+        positions: [corners[ic], corners[ib], corners[ia]],
+        uvs: [quadUvs[ic], quadUvs[ib], quadUvs[ia]],
+        normal: nBack,
+      });
     }
   }
 

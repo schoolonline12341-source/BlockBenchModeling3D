@@ -26,7 +26,8 @@ import {
   serializeProjectForPath,
 } from '../core/ops.js';
 import { describeCubeUVMap, inspectTexture, loadTextureFromFile, runPaintPipeline } from '../core/painter.js';
-import { decodePNG } from '../core/png.js';
+import { decodePNG, encodePNG } from '../core/png.js';
+import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
 import { getRustBinaryPath, isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
@@ -67,7 +68,7 @@ function parseArgs(argv) {
 }
 
 function readJsonFile(path) {
-  return JSON.parse(readFileSync(resolve(path), 'utf8'));
+  return parseJSONWithComments(readFileSync(resolve(path), 'utf8'));
 }
 
 function writeFileEnsureDir(path, content) {
@@ -147,9 +148,11 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.3.0',
+      version: '1.4.0',
+      engine: 'node',
       node: process.version,
-      rust_accelerator_available: isRustAcceleratorAvailable(),
+      rust_accelerator_active: false,
+      rust_binary_present: isRustAcceleratorAvailable(),
       rust_binary: getRustBinaryPath(),
     }, null, 2) + '\n');
     return 0;
@@ -256,14 +259,23 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'edit') {
     const file = positionals[1];
     if (!file) throw new Error('Missing input file');
-    const project = parseAnyBedrockJSON(readJsonFile(file));
+    const existingRaw = readJsonFile(file);
+    const project = parseAnyBedrockJSON(existingRaw);
     const ops = collectOps(flags);
     const results = ops.map((item) => applyProjectOp(project, item));
-    if (flags['pack-uv']) packUVAtlas(project);
-    const compiled = serializeProjectForPath(project, flags.out || '');
+    let atlas = null;
+    if (flags['pack-uv']) {
+      const srcTex = flags.texture ? loadTextureFromFile(resolve(flags.texture)) : null;
+      atlas = packUVAtlas(project, srcTex ? { texture: srcTex } : {});
+      if (atlas.texture && flags['texture-out']) {
+        writeFileEnsureDir(flags['texture-out'], encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba));
+      }
+    }
+    const outPath = flags.out || '';
+    const compiled = serializeProjectForPath(project, outPath, existingRaw);
     if (flags.out) {
       writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
-      process.stdout.write(JSON.stringify({ saved: flags.out, results, summary: getProjectSummary(project) }, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ saved: flags.out, results, atlas, summary: getProjectSummary(project) }, null, 2) + '\n');
     } else {
       process.stdout.write(JSON.stringify(compiled, null, 2) + '\n');
     }
@@ -401,20 +413,32 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const file = positionals[1];
     const target = String(flags.to || 'bedrock').toLowerCase();
     if (!file) throw new Error('Missing input file');
-    const project = parseAnyBedrockJSON(readJsonFile(file));
-    if (flags['pack-uv']) packUVAtlas(project);
-    const texturePng = flags.texture ? readFileSync(resolve(flags.texture)) : extractEmbeddedTexturePNG(project);
+    const rawInput = readJsonFile(file);
+    const project = parseAnyBedrockJSON(rawInput);
+    let texturePng = flags.texture ? readFileSync(resolve(flags.texture)) : extractEmbeddedTexturePNG(project);
+    if (flags['pack-uv']) {
+      const srcTex = texturePng ? decodePNG(texturePng) : null;
+      const atlas = packUVAtlas(project, srcTex ? { texture: srcTex } : {});
+      if (atlas.texture) {
+        texturePng = encodePNG(atlas.texture.width, atlas.texture.height, atlas.texture.rgba);
+        if (flags['texture-out']) writeFileEnsureDir(flags['texture-out'], texturePng);
+      }
+    }
 
     let output;
     let mtlSidecar = null;
     if (['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'].includes(target)) {
-      output = JSON.stringify(compileProjectByTarget(project, target), null, 2) + '\n';
+      const compiledObj = target === 'bedrock'
+        ? serializeProjectForPath(project, flags.out || 'out.geo.json', rawInput)
+        : compileProjectByTarget(project, target);
+      output = JSON.stringify(compiledObj, null, 2) + '\n';
     } else if (target === 'obj') {
       if (texturePng && flags.out) {
         const mtlFile = flags.out.replace(/\.obj$/i, '') + '.mtl';
         const mtlName = basename(mtlFile);
         output = exportOBJ(project, { mtlName });
-        mtlSidecar = { path: mtlFile, content: generateMTL(`${project.identifier || 'model'}_mat`, basename(flags.texture)) };
+        const texFile = flags.texture ? basename(flags.texture) : `${project.identifier || 'model'}.png`;
+        mtlSidecar = { path: mtlFile, content: generateMTL(`${project.identifier || 'model'}_mat`, texFile) };
       } else {
         output = exportOBJ(project);
       }
@@ -471,13 +495,21 @@ export async function runCLI(argv = process.argv.slice(2)) {
     let pose = null;
     if (flags.anim) {
       const animProj = parseAnyBedrockJSON(readJsonFile(flags.anim));
-      const anim = animProj.animations.find((a) => a.name === flags['anim-name']) || animProj.animations[0];
+      const anim = flags['anim-name']
+        ? animProj.animations.find((a) => a.name === flags['anim-name'])
+        : animProj.animations[0];
+      if (flags['anim-name'] && !anim) {
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+      }
       if (anim) {
         const env = flags.env ? JSON.parse(flags.env) : {};
         pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
       }
-    } else if (flags['anim-name'] && project.animations?.length) {
-      const anim = project.animations.find((a) => a.name === flags['anim-name']) || project.animations[0];
+    } else if (flags['anim-name']) {
+      const anim = (project.animations || []).find((a) => a.name === flags['anim-name']);
+      if (!anim) {
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${(project.animations || []).map((a) => a.name).join(', ')}`);
+      }
       const env = flags.env ? JSON.parse(flags.env) : {};
       pose = sampleAnimationPose(anim, Number(flags.time ?? 0), env).pose;
     }
@@ -523,7 +555,12 @@ export async function runCLI(argv = process.argv.slice(2)) {
     let frames = [];
     if (flags.anim || (flags['anim-name'] && project.animations?.length)) {
       const animProj = flags.anim ? parseAnyBedrockJSON(readJsonFile(flags.anim)) : project;
-      const anim = animProj.animations.find((a) => a.name === flags['anim-name']) || animProj.animations[0];
+      const anim = flags['anim-name']
+        ? animProj.animations.find((a) => a.name === flags['anim-name'])
+        : animProj.animations[0];
+      if (flags['anim-name'] && !anim) {
+        throw new Error(`Animation '${flags['anim-name']}' not found. Available: ${animProj.animations.map((a) => a.name).join(', ')}`);
+      }
       if (!anim) throw new Error('No animation found in animation source');
       const count = Math.max(2, Math.min(16, Number(flags.frames ?? 6)));
       const duration = Number(flags.duration ?? (anim.length > 0 ? anim.length : 1));
