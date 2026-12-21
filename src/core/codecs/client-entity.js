@@ -27,22 +27,34 @@ export function parseClientEntity(json) {
   if (!desc || typeof desc !== 'object') {
     throw new Error('Client entity file is missing `minecraft:client_entity.description`');
   }
+  const geometry = structuredClone(desc.geometry || {});
+  const render_controllers = Array.isArray(desc.render_controllers)
+    ? structuredClone(desc.render_controllers)
+    : (desc.render_controllers ? [structuredClone(desc.render_controllers)] : []);
+  const scripts = {};
+  if (desc.scripts?.initialize !== undefined) scripts.initialize = structuredClone(desc.scripts.initialize);
+  scripts.pre_animation = desc.scripts?.pre_animation !== undefined ? structuredClone(desc.scripts.pre_animation) : null;
+  scripts.scale = desc.scripts?.scale ?? null;
+  scripts.animate = desc.scripts?.animate ? structuredClone(desc.scripts.animate) : [];
+  if (desc.scripts?.variables !== undefined) scripts.variables = structuredClone(desc.scripts.variables);
+
   return {
+    format_version: json.format_version || '1.10.0',
     identifier: String(desc.identifier || ''),
-    geometries: structuredClone(desc.geometry || {}),
+    // Canonical exporter-compatible keys:
+    geometry,
+    render_controllers,
+    // Backward-compatible aliases kept for existing callers:
+    geometries: structuredClone(geometry),
+    renderControllers: structuredClone(render_controllers),
     textures: structuredClone(desc.textures || {}),
     materials: structuredClone(desc.materials || {}),
     animations: structuredClone(desc.animations || {}),
-    renderControllers: Array.isArray(desc.render_controllers)
-      ? structuredClone(desc.render_controllers)
-      : (desc.render_controllers ? [structuredClone(desc.render_controllers)] : []),
-    scripts: {
-      pre_animation: desc.scripts?.pre_animation !== undefined ? structuredClone(desc.scripts.pre_animation) : null,
-      scale: desc.scripts?.scale ?? null,
-      animate: desc.scripts?.animate
-        ? structuredClone(desc.scripts.animate)
-        : [],
-    },
+    scripts,
+    ...(desc.particle_effects !== undefined ? { particle_effects: structuredClone(desc.particle_effects) } : {}),
+    ...(desc.sound_effects !== undefined ? { sound_effects: structuredClone(desc.sound_effects) } : {}),
+    ...(desc.spawn_egg !== undefined ? { spawn_egg: structuredClone(desc.spawn_egg) } : {}),
+    ...(desc.enable_attachables !== undefined ? { enable_attachables: Boolean(desc.enable_attachables) } : {}),
     // Vanilla scripts.variables entries are visibility flags ('public'/'private'), not numeric values.
     scriptVariablesRaw: desc.scripts?.variables ? structuredClone(desc.scripts.variables) : null,
   };

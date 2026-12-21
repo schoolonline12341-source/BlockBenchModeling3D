@@ -4,23 +4,28 @@
  */
 
 import { evalMolangScript } from './molang.js';
+import { buildLifeSimulationEnv } from './mob-presets.js';
 
 export function buildPreviewEnv({
   baseEnv = {},
+  lifeSim = null,
   variablePlaceholders = null,
   preAnimation = null,
   overrideVariables = null,
-  time = 0,
+  time = undefined,
 } = {}) {
-  const t = Number(time) || 0;
+  const t = time !== undefined ? (Number(time) || 0) : (Number(lifeSim?.time) || 0);
+  const sim = lifeSim && typeof lifeSim === 'object' ? buildLifeSimulationEnv({ ...lifeSim, time: t }) : null;
   const query = {
     modified_distance_moved: 1.5,
     modified_move_speed: 0.2,
+    ...(sim?.query || {}),
     ...(baseEnv.query || baseEnv.q || {}),
     anim_time: t,
   };
   let vars = {
     gliding_speed_value: 1,
+    ...(sim?.variable || {}),
     ...(baseEnv.variable || baseEnv.v || {}),
   };
   const warnings = [];

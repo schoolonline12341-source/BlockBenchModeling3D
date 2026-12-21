@@ -390,7 +390,7 @@ export function applyPaintOp(project, tex, op) {
     case 'fill_cube':
     case 'fill_face': {
       const cubes = selectCubes(project, op.cube ?? op.target ?? 'all');
-      const faces = op.type === 'fill_face' ? selectFaces(op.face || 'north') : selectFaces(op.faces || 'all');
+      const faces = op.type === 'fill_face' ? selectFaces(op.face || op.faces || 'north') : selectFaces(op.faces || op.face || 'all');
       const base = parseColor(op.color, [160, 165, 175, 255]);
       const directional = op.directional_shade !== false;
       let painted = 0;

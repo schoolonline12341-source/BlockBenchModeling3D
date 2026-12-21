@@ -661,7 +661,18 @@ test('v1.7: mirror_bones symmetry (mirrored vs shared UV), Molang presets, and r
 
   // Rig slot presets & Molang presets
   const rig = createPresetProject('empty', 'rigged_mob');
-  assert.deepEqual(RIG_SLOT_PRESETS, ['humanoid_rig', 'held_item_slots', 'armor_slots']);
+  assert.deepEqual(RIG_SLOT_PRESETS, [
+    'humanoid_rig',
+    'held_item_slots',
+    'armor_slots',
+    'quadruped_rig',
+    'dragon_rig',
+    'bird_rig',
+    'fish_rig',
+    'serpent_rig',
+    'spider_rig',
+    'small_biped_rig',
+  ]);
   assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'humanoid_rig' }).created_bones.length >= 7);
   assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'held_item_slots' }).created_bones.includes('rightItem'));
   assert.ok(applyProjectOp(rig, { type: 'setup_rig_slots', preset: 'armor_slots' }).created_locators.includes('armor_offset'));

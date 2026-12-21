@@ -5,7 +5,8 @@
 
 import { mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, relative } from 'node:path';
-import { calculateVisibleBox, getProjectSummary } from '../core/model.js';
+import { cloneProject, calculateVisibleBox, getProjectSummary } from '../core/model.js';
+import { applyTexturePreset } from '../core/texture-presets.js';
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry, isModernBedrockGeo, listGeometries } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
@@ -89,7 +90,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     sendJSON(200, {
       status: 'ok',
       service: 'bedrock-bb',
-      version: '1.8.0',
+      version: '1.9.0',
       engine: 'node',
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
@@ -101,7 +102,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   if (method === 'GET' && pathname === '/api/info') {
     sendJSON(200, {
       name: 'bedrock-bb',
-      version: '1.8.0',
+      version: '1.9.0',
       engine: 'node',
       formats: ['bedrock', 'bedrock_block', 'bedrock_old', 'voxel_shape', 'bbmodel', 'animation', 'animation_controller'],
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png', 'mcaddon'],
@@ -290,8 +291,14 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   // Generate a clean procedural creature rig
   if (method === 'POST' && pathname === '/api/create-creature') {
     const template = String(body?.template || 'quadruped');
-    const proj = createCreatureTemplate(template, body?.identifier || null);
-    sendJSON(200, { template, summary: getProjectSummary(proj), geometry: compileBedrockGeometry(proj) });
+    const proj = createCreatureTemplate(template, body?.identifier || null, body?.params || {});
+    let paintSummary = null;
+    if (body?.texture_preset) {
+      const painted = applyTexturePreset(proj, { preset: String(body.texture_preset), palette: body?.palette });
+      attachEmbeddedTexturePNG(proj, painted.png, `${proj.identifier}.png`);
+      paintSummary = { preset: painted.preset, ops_applied: painted.ops_applied, zones_painted: painted.zones_painted };
+    }
+    sendJSON(200, { template, params: body?.params || {}, paint: paintSummary, summary: getProjectSummary(proj), geometry: compileBedrockGeometry(proj) });
     return;
   }
 
@@ -311,8 +318,19 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
   // Apply declarative editing operations to a model and return updated geometry
   if (method === 'POST' && pathname === '/api/edit') {
     const project = coerceProject(body?.model);
+    const beforeProj = body?.dry_run ? cloneProject(project) : null;
     const ops = Array.isArray(body?.ops) ? body.ops : [];
     const results = ops.map((op) => applyProjectOp(project, op));
+    if (body?.dry_run) {
+      sendJSON(200, {
+        dry_run: true,
+        results,
+        diff: diffProjects(beforeProj, project),
+        summary: getProjectSummary(project),
+        validation: validateProject(project),
+      });
+      return;
+    }
     sendJSON(200, {
       results,
       summary: getProjectSummary(project),
@@ -428,6 +446,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       : null;
     const built = buildPreviewEnv({
       baseEnv,
+      lifeSim: body?.life_sim || null,
       variablePlaceholders: body?.variable_placeholders ?? project.variable_placeholders ?? null,
       preAnimation: entPre,
       overrideVariables: baseEnv.variable || baseEnv.v || null,
@@ -530,6 +549,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
           const ft = (duration * i) / count;
           const built = buildPreviewEnv({
             baseEnv,
+            lifeSim: body?.life_sim || null,
             variablePlaceholders: body?.variable_placeholders ?? project.variable_placeholders ?? null,
             preAnimation: entPre,
             overrideVariables: baseEnv.variable || baseEnv.v || null,

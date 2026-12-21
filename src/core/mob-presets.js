@@ -28,7 +28,18 @@ export const ANIMATION_PRESETS = [
   'ear_twitch',
 ];
 
-export const RIG_SLOT_PRESETS = ['humanoid_rig', 'held_item_slots', 'armor_slots'];
+export const RIG_SLOT_PRESETS = [
+  'humanoid_rig',
+  'held_item_slots',
+  'armor_slots',
+  'quadruped_rig',
+  'dragon_rig',
+  'bird_rig',
+  'fish_rig',
+  'serpent_rig',
+  'spider_rig',
+  'small_biped_rig',
+];
 
 function findBoneCI(project, candidates) {
   const bones = project.bones || [];
@@ -432,7 +443,7 @@ export function buildLifeSimulationEnv(opts = {}) {
  * Non-destructive: keeps any existing bones/locators untouched.
  */
 export function setupRigSlots(project, opts = {}) {
-  const preset = String(opts.preset || 'held_item_slots').toLowerCase();
+  const preset = String((typeof opts === 'string' ? opts : opts?.preset) || 'held_item_slots').toLowerCase();
   if (!RIG_SLOT_PRESETS.includes(preset)) {
     throw new Error(`Unknown rig slot preset '${preset}'. Valid: ${RIG_SLOT_PRESETS.join(', ')}`);
   }
@@ -472,7 +483,7 @@ export function setupRigSlots(project, opts = {}) {
     ensureBone({ name: 'leftItem', parent: lArm, origin: [-6, 15, -1], binding: 'q.item_slot_to_bone_name(c.item_slot)' });
     ensureLocator({ name: 'hand_right', bone: rArm, position: [6, 15, -1] });
     ensureLocator({ name: 'hand_left', bone: lArm, position: [-6, 15, -1] });
-  } else {
+  } else if (preset === 'armor_slots') {
     // armor_slots
     const body = findBoneCI(project, ['body', 'torso', 'root']) || ensureBone({ name: 'body', origin: [0, 12, 0] });
     const head = findBoneCI(project, ['head']) || ensureBone({ name: 'head', parent: body, origin: [0, 24, 0] });
@@ -481,6 +492,65 @@ export function setupRigSlots(project, opts = {}) {
     ensureBone({ name: 'leggings', parent: body, origin: [0, 12, 0] });
     ensureBone({ name: 'boots', parent: findBoneCI(project, ['root']) || body, origin: [0, 0, 0] });
     ensureLocator({ name: 'armor_offset', bone: body, position: [0, 20, 0] });
+  } else {
+    // Creature template rigs with matching bone names + seat/lead/breath locators
+    const root = ensureBone({ name: 'root', origin: [0, 0, 0] });
+    const body = ensureBone({ name: 'body', parent: root, origin: [0, 10, 0] });
+    const head = ensureBone({ name: 'head', parent: body, origin: [0, 12, -6] });
+    ensureLocator({ name: 'lead', bone: head, position: [0, 12, -8] });
+    if (preset === 'quadruped_rig') {
+      ensureBone({ name: 'earL', parent: head, origin: [-2.5, 16, -9] });
+      ensureBone({ name: 'earR', parent: head, origin: [2.5, 16, -9] });
+      ensureBone({ name: 'tail', parent: body, origin: [0, 12, 7] });
+      ensureBone({ name: 'frontLeftLeg', parent: body, origin: [-3, 7, -5] });
+      ensureBone({ name: 'frontRightLeg', parent: body, origin: [3, 7, -5] });
+      ensureBone({ name: 'backLeftLeg', parent: body, origin: [-3, 7, 5] });
+      ensureBone({ name: 'backRightLeg', parent: body, origin: [3, 7, 5] });
+      ensureLocator({ name: 'seat', bone: body, position: [0, 14.5, 0] });
+    } else if (preset === 'dragon_rig') {
+      const neck = ensureBone({ name: 'neck', parent: body, origin: [0, 16, -9] });
+      const lw = ensureBone({ name: 'leftWing', parent: body, origin: [-5, 18, -3] });
+      const rw = ensureBone({ name: 'rightWing', parent: body, origin: [5, 18, -3] });
+      ensureBone({ name: 'leftWingTip', parent: lw, origin: [-19, 19, -3] });
+      ensureBone({ name: 'rightWingTip', parent: rw, origin: [19, 19, -3] });
+      ensureBone({ name: 'jaw', parent: head, origin: [0, 17.5, -17] });
+      const t0 = ensureBone({ name: 'tail', parent: body, origin: [0, 14, 9] });
+      ensureBone({ name: 'tail1', parent: t0, origin: [0, 14, 17] });
+      ensureBone({ name: 'frontLeftLeg', parent: body, origin: [-4, 10, -6] });
+      ensureBone({ name: 'frontRightLeg', parent: body, origin: [4, 10, -6] });
+      ensureBone({ name: 'backLeftLeg', parent: body, origin: [-4.5, 10, 6] });
+      ensureBone({ name: 'backRightLeg', parent: body, origin: [4.5, 10, 6] });
+      ensureLocator({ name: 'seat', bone: body, position: [0, 19.5, 0] });
+      ensureLocator({ name: 'breath', bone: head, position: [0, 18, -24] });
+      void neck;
+    } else if (preset === 'bird_rig') {
+      ensureBone({ name: 'leftWing', parent: body, origin: [-2.5, 7.5, 0] });
+      ensureBone({ name: 'rightWing', parent: body, origin: [2.5, 7.5, 0] });
+      ensureBone({ name: 'tail', parent: body, origin: [0, 6, 3] });
+      ensureBone({ name: 'leftLeg', parent: root, origin: [-1.5, 4, 0] });
+      ensureBone({ name: 'rightLeg', parent: root, origin: [1.5, 4, 0] });
+    } else if (preset === 'fish_rig') {
+      ensureBone({ name: 'tail', parent: body, origin: [0, 5, 5] });
+      ensureBone({ name: 'leftWing', parent: body, origin: [-2, 4.5, -1] });
+      ensureBone({ name: 'rightWing', parent: body, origin: [2, 4.5, -1] });
+    } else if (preset === 'serpent_rig') {
+      let prev = root;
+      for (let i = 1; i <= 4; i++) prev = ensureBone({ name: `body${i}`, parent: prev, origin: [0, 2, -10 + (i - 1) * 5] });
+      ensureBone({ name: 'tail', parent: prev, origin: [0, 2, 10] });
+    } else if (preset === 'spider_rig') {
+      ensureBone({ name: 'abdomen', parent: body, origin: [0, 7, 5] });
+      for (let i = 1; i <= 4; i++) {
+        ensureBone({ name: `leftLeg${i}`, parent: body, origin: [-3.5, 5.5, -5 + i * 2] });
+        ensureBone({ name: `rightLeg${i}`, parent: body, origin: [3.5, 5.5, -5 + i * 2] });
+      }
+    } else if (preset === 'small_biped_rig') {
+      const la = ensureBone({ name: 'leftArm', parent: body, origin: [-4, 11, 0] });
+      const ra = ensureBone({ name: 'rightArm', parent: body, origin: [4, 11, 0] });
+      ensureBone({ name: 'rightItem', parent: ra, origin: [4, 6, 0], binding: 'q.item_slot_to_bone_name(c.item_slot)' });
+      ensureBone({ name: 'leftItem', parent: la, origin: [-4, 6, 0], binding: 'q.item_slot_to_bone_name(c.item_slot)' });
+      ensureBone({ name: 'leftLeg', parent: root, origin: [-1.5, 5, 0] });
+      ensureBone({ name: 'rightLeg', parent: root, origin: [1.5, 5, 0] });
+    }
   }
 
   return { preset, created_bones: createdBones, created_locators: createdLocators };

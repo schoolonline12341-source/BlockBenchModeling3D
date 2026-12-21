@@ -7,7 +7,8 @@
 import readline from 'node:readline';
 import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, unlinkSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, relative } from 'node:path';
-import { createProject, getProjectSummary } from '../core/model.js';
+import { cloneProject, createProject, getProjectSummary } from '../core/model.js';
+import { applyTexturePreset } from '../core/texture-presets.js';
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
@@ -115,6 +116,8 @@ const TOOLS = [
       properties: {
         preset: { type: 'string', enum: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'] },
         identifier: { type: 'string' },
+        params: { type: 'object', description: 'Optional creature parameters: { scale, bodyScale, headScale, legLength, neckLength, wingspan, tailSegments, snapInt }.' },
+        texture_preset: { type: 'string', enum: ['wolf', 'dragon', 'robin', 'ocean', 'spider', 'serpent', 'forest_spirit'], description: 'Optional automatic zone-aware creature texture painter preset.' },
         format: { type: 'string', enum: ['bedrock', 'bedrock_block'] },
         texture_width: { type: 'number' },
         texture_height: { type: 'number' },
@@ -122,6 +125,7 @@ const TOOLS = [
         ops: { type: 'array', items: { type: 'object' } },
         pack_uv: { type: 'boolean' },
         paint_ops: { type: 'array', items: { type: 'object' } },
+        dry_run: { type: 'boolean', description: 'Return summary + validation without writing files.' },
         output_path: { type: 'string' },
         texture_output_path: { type: 'string' },
       },
@@ -162,6 +166,7 @@ const TOOLS = [
         model: { type: 'object' },
         ops: { type: 'array', items: { type: 'object' } },
         pack_uv: { type: 'boolean' },
+        dry_run: { type: 'boolean', description: 'Return diffProjects + validation without writing files.' },
         output_path: { type: 'string' },
       },
     },
@@ -241,7 +246,7 @@ const TOOLS = [
   },
   {
     name: 'bedrock_controller_edit',
-    description: 'Create or edit Bedrock 1.10.0 animation controllers declaratively inside either standalone `.animation_controller.json` OR a `.bbmodel` project file.',
+    description: 'Create or edit Bedrock 1.10.0 animation controllers declaratively (add/remove controller, add/update/remove state, add/remove transition, add/remove state animation) inside `.animation_controller.json` OR `.bbmodel`.',
     inputSchema: {
       type: 'object',
       required: ['ops'],
@@ -338,6 +343,7 @@ const TOOLS = [
         entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
         variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
         env: { type: 'object' },
+        life_sim: { type: 'object', description: 'Simulated Bedrock life queries merged into env: { time, ground_speed, is_baby, variant, has_rider, is_on_ground, ... }.' },
         output_path: { type: 'string' },
         view: { type: 'string', enum: ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'] },
         yaw: { type: 'number' },
@@ -380,6 +386,7 @@ const TOOLS = [
         entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
         variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
         env: { type: 'object' },
+        life_sim: { type: 'object', description: 'Simulated Bedrock life queries merged into env: { time, ground_speed, is_baby, variant, has_rider, is_on_ground, ... }.' },
         show_locators: { type: 'boolean' },
         locators_xray: { type: 'boolean' },
         show_bounds: { type: 'boolean', description: 'Draw visible_bounds (gold) and minecraft:collision_box (cyan) wireframe boxes.' },
@@ -526,7 +533,7 @@ function callTool(name, args, workspaceRoot) {
     }
     case 'bedrock_create': {
       const project = args.preset
-        ? createPresetProject(args.preset, args.identifier || null)
+        ? createPresetProject(args.preset, args.identifier || null, args.params || {})
         : createProject({
           format: args.format || 'bedrock',
           identifier: args.identifier || 'custom_model',
@@ -538,11 +545,28 @@ function callTool(name, args, workspaceRoot) {
       const results = (args.ops || []).map((op) => applyProjectOp(project, op));
       const atlas = args.pack_uv ? packUVAtlas(project) : null;
       let texInfo = null;
+      if (args.texture_preset) {
+        const paintedPreset = applyTexturePreset(project, { preset: args.texture_preset });
+        attachEmbeddedTexturePNG(project, paintedPreset.png, `${project.identifier}.png`);
+        if (args.texture_output_path) writeJailed(workspaceRoot, args.texture_output_path, paintedPreset.png);
+        texInfo = { saved: args.texture_output_path || 'embedded', preset: paintedPreset.preset, ops_applied: paintedPreset.ops_applied, zones_painted: paintedPreset.zones_painted };
+      }
       if (args.paint_ops) {
         const painted = runPaintPipeline(project, args.paint_ops);
         attachEmbeddedTexturePNG(project, painted.png, `${project.identifier}.png`);
         if (args.texture_output_path) writeJailed(workspaceRoot, args.texture_output_path, painted.png);
         texInfo = { saved: args.texture_output_path || 'embedded', ...inspectTexture(painted.texture, project) };
+      }
+      if (args.dry_run) {
+        return wrapResult({
+          dry_run: true,
+          saved: null,
+          ops_applied: results.length,
+          atlas,
+          texture: texInfo,
+          summary: getProjectSummary(project),
+          validation: validateProject(project),
+        });
       }
       const compiled = serializeProjectForPath(project, args.output_path || '');
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
@@ -578,8 +602,19 @@ function callTool(name, args, workspaceRoot) {
     }
     case 'bedrock_edit': {
       const { raw: existingRaw, project } = loadModelRaw(args, workspaceRoot);
+      const beforeProj = args.dry_run ? cloneProject(project) : null;
       const results = (args.ops || []).map((op) => applyProjectOp(project, op));
       if (args.pack_uv) packUVAtlas(project);
+      if (args.dry_run) {
+        return wrapResult({
+          dry_run: true,
+          saved: null,
+          results,
+          diff: diffProjects(beforeProj, project),
+          summary: getProjectSummary(project),
+          validation: validateProject(project),
+        });
+      }
       const outPath = args.output_path || args.path || '';
       const compiled = serializeProjectForPath(project, outPath, existingRaw);
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, JSON.stringify(compiled, null, 2) + '\n');
@@ -851,6 +886,7 @@ function callTool(name, args, workspaceRoot) {
         : null;
       const built = buildPreviewEnv({
         baseEnv,
+        lifeSim: args.life_sim || null,
         variablePlaceholders: args.variable_placeholders ?? project.variable_placeholders ?? null,
         preAnimation: preAnim,
         overrideVariables: baseEnv.variable || baseEnv.v || null,
@@ -937,6 +973,7 @@ function callTool(name, args, workspaceRoot) {
           const ft = (duration * i) / count;
           const built = buildPreviewEnv({
             baseEnv,
+            lifeSim: args.life_sim || null,
             variablePlaceholders: args.variable_placeholders ?? project.variable_placeholders ?? null,
             preAnimation: preAnim,
             overrideVariables: baseEnv.variable || baseEnv.v || null,
@@ -1024,7 +1061,7 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
             capabilities: { tools: {} },
             serverInfo: {
               name: 'bedrock-bb',
-              version: '1.8.0',
+              version: '1.9.0',
               engine: 'node',
             },
           },

@@ -1,7 +1,8 @@
 /**
- * Clean-room procedural Bedrock creature templates (P1 #4).
+ * Clean-room parameterized Bedrock creature templates (P1).
  * Generates Box-UV-packed, zero-error Bedrock rigs with standard bone naming conventions
- * for quadrupeds, flying dragons, birds, fish, serpents, spiders, and small bipeds.
+ * and optional shape parameterization: scale, bodyScale, legLength, neckLength, headScale,
+ * tailSegments, wingspan, and snapInt.
  */
 
 import { createBone, createCube, createLocator, createProject } from './model.js';
@@ -29,16 +30,124 @@ function addBox(proj, bone, name, from, to, origin = null, mirror = false) {
   }));
 }
 
+function applyTemplateParams(proj, params = {}) {
+  const scale = Number(params.scale ?? 1);
+  const bodyScale = Number(params.bodyScale ?? 1);
+  const headScale = Number(params.headScale ?? 1);
+  const legLength = Number(params.legLength ?? 1);
+  const wingspan = Number(params.wingspan ?? 1);
+  const neckLength = Number(params.neckLength ?? 1);
+  const snapInt = Boolean(params.snapInt);
+
+  const r = (v) => (snapInt ? Math.round(v) : Number(v.toFixed(3)));
+
+  if (headScale !== 1) {
+    const headBone = proj.bones.find((b) => b.name.toLowerCase() === 'head');
+    if (headBone) {
+      const p = headBone.origin;
+      for (const c of proj.cubes) {
+        if (c.bone && (c.bone.toLowerCase() === 'head' || c.bone.toLowerCase().includes('ear') || c.bone.toLowerCase() === 'jaw')) {
+          c.from = c.from.map((v, i) => p[i] + (v - p[i]) * headScale);
+          c.to = c.to.map((v, i) => p[i] + (v - p[i]) * headScale);
+        }
+      }
+    }
+  }
+
+  if (bodyScale !== 1) {
+    const bodyBone = proj.bones.find((b) => b.name.toLowerCase() === 'body');
+    if (bodyBone) {
+      const p = bodyBone.origin;
+      for (const c of proj.cubes) {
+        if (c.bone && c.bone.toLowerCase() === 'body') {
+          c.from = c.from.map((v, i) => p[i] + (v - p[i]) * bodyScale);
+          c.to = c.to.map((v, i) => p[i] + (v - p[i]) * bodyScale);
+        }
+      }
+    }
+  }
+
+  if (wingspan !== 1) {
+    for (const c of proj.cubes) {
+      if (c.bone && c.bone.toLowerCase().includes('wing')) {
+        c.from[0] *= wingspan;
+        c.to[0] *= wingspan;
+        c.origin[0] *= wingspan;
+      }
+    }
+    for (const b of proj.bones) {
+      if (b.name.toLowerCase().includes('wing')) b.origin[0] *= wingspan;
+    }
+  }
+
+  if (neckLength !== 1) {
+    const delta = (neckLength - 1) * 6;
+    for (const c of proj.cubes) {
+      const bn = String(c.bone || '').toLowerCase();
+      if (bn === 'neck') c.from[2] -= delta;
+      else if (bn === 'head' || bn === 'jaw' || bn.includes('ear')) {
+        c.from[2] -= delta; c.to[2] -= delta; c.origin[2] -= delta;
+      }
+    }
+    for (const b of proj.bones) {
+      const bn = b.name.toLowerCase();
+      if (bn === 'head' || bn === 'jaw' || bn.includes('ear')) b.origin[2] -= delta;
+    }
+  }
+
+  if (legLength !== 1) {
+    // Stretch legs downward and shift upper body upward to stay grounded at Y=0
+    let maxShift = 0;
+    for (const c of proj.cubes) {
+      if (c.bone && c.bone.toLowerCase().includes('leg') && c.from[1] <= 0.5) {
+        const h = c.to[1] - c.from[1];
+        const add = h * (legLength - 1);
+        if (add > maxShift) maxShift = add;
+      }
+    }
+    for (const c of proj.cubes) {
+      if (c.bone && c.bone.toLowerCase().includes('leg') && c.from[1] <= 0.5) {
+        c.to[1] += maxShift;
+      } else {
+        c.from[1] += maxShift;
+        c.to[1] += maxShift;
+      }
+      c.origin[1] += maxShift;
+    }
+    for (const b of proj.bones) {
+      if (b.name.toLowerCase() !== 'root') b.origin[1] += maxShift;
+    }
+    for (const l of proj.locators || []) l.position[1] += maxShift;
+  }
+
+  if (scale !== 1 || snapInt) {
+    for (const b of proj.bones) b.origin = b.origin.map((v) => r(v * scale));
+    for (const c of proj.cubes) {
+      c.from = c.from.map((v) => r(v * scale));
+      c.to = c.to.map((v) => r(v * scale));
+      c.origin = c.origin.map((v) => r(v * scale));
+      if (snapInt) {
+        for (let i = 0; i < 3; i++) {
+          if (Math.abs(c.to[i] - c.from[i]) < 1) c.to[i] = c.from[i] + 1;
+        }
+      }
+    }
+    for (const l of proj.locators || []) l.position = l.position.map((v) => r(v * scale));
+  }
+}
+
 /**
- * Create a clean, Box-UV-packed Bedrock creature rig from a template name.
+ * Create a clean, Box-UV-packed Bedrock creature rig from a template name + optional params.
+ * Supported params: `{ scale, bodyScale, headScale, legLength, neckLength, wingspan, tailSegments, snapInt }`.
  */
-export function createCreatureTemplate(template, identifier = null) {
+export function createCreatureTemplate(template, identifier = null, params = {}) {
   const t = String(template || '').toLowerCase();
   if (!CREATURE_TEMPLATES.includes(t)) {
     throw new Error(`Unknown creature template '${template}'. Valid: ${CREATURE_TEMPLATES.join(', ')}`);
   }
   const id = String(identifier || t).replace(/^geometry\./, '');
   const proj = createProject({ identifier: id, format: 'bedrock', box_uv: true, texture_width: 64, texture_height: 64 });
+  const extraTailSegs = Math.max(1, Math.min(8, Math.round(Number(params.tailSegments ?? (t === 'dragon' ? 2 : (t === 'serpent' ? 5 : 1))))));
 
   if (t === 'quadruped') {
     proj.bones.push(
@@ -47,7 +156,6 @@ export function createCreatureTemplate(template, identifier = null) {
       createBone({ name: 'head', parent: 'body', origin: [0, 12, -7] }),
       createBone({ name: 'earL', parent: 'head', origin: [-2.5, 16, -9] }),
       createBone({ name: 'earR', parent: 'head', origin: [2.5, 16, -9] }),
-      createBone({ name: 'tail', parent: 'body', origin: [0, 12, 7] }),
       createBone({ name: 'frontLeftLeg', parent: 'body', origin: [-3, 7, -5] }),
       createBone({ name: 'frontRightLeg', parent: 'body', origin: [3, 7, -5] }),
       createBone({ name: 'backLeftLeg', parent: 'body', origin: [-3, 7, 5] }),
@@ -58,7 +166,15 @@ export function createCreatureTemplate(template, identifier = null) {
     addBox(proj, 'head', 'snout', [-2, 9.5, -16], [2, 12.5, -13]);
     addBox(proj, 'earL', 'ear_l', [-3.5, 16, -10], [-1.5, 18.5, -9]);
     addBox(proj, 'earR', 'ear_r', [1.5, 16, -10], [3.5, 18.5, -9], null, true);
-    addBox(proj, 'tail', 'tail_main', [-1, 11, 7], [1, 13, 14]);
+    let prev = 'body';
+    for (let i = 0; i < extraTailSegs; i++) {
+      const bn = i === 0 ? 'tail' : `tail${i}`;
+      const z0 = 7 + i * (7 / extraTailSegs);
+      const z1 = 7 + (i + 1) * (7 / extraTailSegs);
+      proj.bones.push(createBone({ name: bn, parent: prev, origin: [0, 12, z0] }));
+      addBox(proj, bn, i === 0 ? 'tail_main' : `tail_seg_${i}`, [-1, 11, z0], [1, 13, z1]);
+      prev = bn;
+    }
     addBox(proj, 'frontLeftLeg', 'fl_leg', [-4, 0, -6.5], [-2, 7, -3.5]);
     addBox(proj, 'frontRightLeg', 'fr_leg', [2, 0, -6.5], [4, 7, -3.5], null, true);
     addBox(proj, 'backLeftLeg', 'bl_leg', [-4, 0, 3.5], [-2, 7, 6.5]);
@@ -75,8 +191,6 @@ export function createCreatureTemplate(template, identifier = null) {
       createBone({ name: 'leftWingTip', parent: 'leftWing', origin: [-19, 19, -3] }),
       createBone({ name: 'rightWing', parent: 'body', origin: [5, 18, -3] }),
       createBone({ name: 'rightWingTip', parent: 'rightWing', origin: [19, 19, -3] }),
-      createBone({ name: 'tail', parent: 'body', origin: [0, 14, 9] }),
-      createBone({ name: 'tail1', parent: 'tail', origin: [0, 14, 17] }),
       createBone({ name: 'frontLeftLeg', parent: 'body', origin: [-4, 10, -6] }),
       createBone({ name: 'frontRightLeg', parent: 'body', origin: [4, 10, -6] }),
       createBone({ name: 'backLeftLeg', parent: 'body', origin: [-4.5, 10, 6] }),
@@ -90,8 +204,15 @@ export function createCreatureTemplate(template, identifier = null) {
     addBox(proj, 'leftWingTip', 'l_wing_outer', [-31, 18.5, -4], [-19, 19.5, 3]);
     addBox(proj, 'rightWing', 'r_wing_inner', [5, 18, -5], [19, 20, 4], null, true);
     addBox(proj, 'rightWingTip', 'r_wing_outer', [19, 18.5, -4], [31, 19.5, 3], null, true);
-    addBox(proj, 'tail', 'tail_base', [-3, 12, 9], [3, 16, 17]);
-    addBox(proj, 'tail1', 'tail_tip', [-2, 12.5, 17], [2, 15.5, 25]);
+    let prev = 'body';
+    for (let i = 0; i < extraTailSegs; i++) {
+      const bn = i === 0 ? 'tail' : `tail${i}`;
+      const z0 = 9 + i * 8;
+      const w = Math.max(1.2, 3 - i * 0.5);
+      proj.bones.push(createBone({ name: bn, parent: prev, origin: [0, 14, z0] }));
+      addBox(proj, bn, i === 0 ? 'tail_base' : `tail_seg_${i}`, [-w, 12 + Math.min(1, i * 0.2), z0], [w, 16 - Math.min(1, i * 0.2), z0 + 8]);
+      prev = bn;
+    }
     addBox(proj, 'frontLeftLeg', 'fl_leg', [-5.5, 0, -7.5], [-2.5, 10, -4.5]);
     addBox(proj, 'frontRightLeg', 'fr_leg', [2.5, 0, -7.5], [5.5, 10, -4.5], null, true);
     addBox(proj, 'backLeftLeg', 'bl_leg', [-6, 0, 4.5], [-3, 10, 7.5]);
@@ -139,8 +260,8 @@ export function createCreatureTemplate(template, identifier = null) {
     );
     addBox(proj, 'head', 'skull', [-2.5, 0, -15], [2.5, 4, -10]);
     let prev = 'root';
-    for (let i = 1; i <= 5; i++) {
-      const name = i === 5 ? 'tail' : `body${i}`;
+    for (let i = 1; i <= extraTailSegs; i++) {
+      const name = i === extraTailSegs ? 'tail' : `body${i}`;
       const z0 = -10 + (i - 1) * 5;
       const w = Math.max(1, 2.5 - (i - 1) * 0.35);
       proj.bones.push(createBone({ name, parent: prev, origin: [0, 2, z0] }));
@@ -174,7 +295,6 @@ export function createCreatureTemplate(template, identifier = null) {
       addBox(proj, rName, `r_leg_${idx + 1}`, [3.5, 4.75, z - 0.65], [13.5, 6.25, z + 0.65], null, true);
     });
   } else {
-    // small_biped
     proj.bones.push(
       createBone({ name: 'root', origin: [0, 0, 0] }),
       createBone({ name: 'body', parent: 'root', origin: [0, 6, 0] }),
@@ -194,6 +314,7 @@ export function createCreatureTemplate(template, identifier = null) {
     addBox(proj, 'rightLeg', 'r_leg', [0.5, 0, -1], [2.5, 5, 1], null, true);
   }
 
+  applyTemplateParams(proj, params);
   packUVAtlas(proj, { mode: 'box_uv', padding: 1 });
   return proj;
 }

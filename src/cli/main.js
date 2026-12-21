@@ -4,7 +4,8 @@
 
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { basename, dirname, extname, join, resolve } from 'node:path';
-import { calculateVisibleBox, createProject, getProjectSummary } from '../core/model.js';
+import { cloneProject, calculateVisibleBox, createProject, getProjectSummary } from '../core/model.js';
+import { applyTexturePreset } from '../core/texture-presets.js';
 import { getCapabilities } from '../core/capabilities.js';
 import { compileBedrockGeometry, isModernBedrockGeo, listGeometries } from '../core/codecs/bedrock.js';
 import { compileLegacyBedrockGeometry } from '../core/codecs/bedrock-old.js';
@@ -167,7 +168,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   if (cmd === 'engine') {
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
-      version: '1.8.0',
+      version: '1.9.0',
       engine: 'node',
       node: process.version,
       rust_accelerator_active: false,
@@ -193,8 +194,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
 
   if (cmd === 'create') {
     let project;
+    const params = flags.params ? JSON.parse(String(flags.params)) : {};
     if (flags.preset) {
-      project = createPresetProject(String(flags.preset), flags.identifier || null);
+      project = createPresetProject(String(flags.preset), flags.identifier || null, params);
     } else {
       let tw = 64, th = 64;
       if (typeof flags['texture-size'] === 'string' && flags['texture-size'].includes('x')) {
@@ -225,8 +227,25 @@ export async function runCLI(argv = process.argv.slice(2)) {
       }
       paintSummary = { saved: flags['paint-out'] || 'embedded', ...inspectTexture(painted.texture, project) };
     }
+    if (flags['texture-preset']) {
+      const paintedPreset = applyTexturePreset(project, { preset: String(flags['texture-preset']) });
+      attachEmbeddedTexturePNG(project, paintedPreset.png, `${project.identifier}.png`);
+      if (flags['paint-out']) writeFileEnsureDir(flags['paint-out'], paintedPreset.png);
+      paintSummary = { saved: flags['paint-out'] || 'embedded', preset: paintedPreset.preset, ops_applied: paintedPreset.ops_applied, zones_painted: paintedPreset.zones_painted };
+    }
     const compiled = serializeProjectForPath(project, flags.out || '');
     const report = validateProject(project);
+    if (flags['dry-run']) {
+      process.stdout.write(JSON.stringify({
+        dry_run: true,
+        ops_applied: results.length,
+        atlas,
+        paint: paintSummary,
+        summary: getProjectSummary(project),
+        validation: report,
+      }, null, 2) + '\n');
+      return 0;
+    }
     if (flags.out) {
       writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
       process.stdout.write(JSON.stringify({
@@ -286,6 +305,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
     if (flags.geometry) parseOpts.identifier = String(flags.geometry);
     else if (flags['geo-index'] !== undefined) parseOpts.index = Number(flags['geo-index']);
     const project = parseAnyBedrockJSON(existingRaw, parseOpts);
+    const beforeProj = flags['dry-run'] ? cloneProject(project) : null;
     const ops = collectOps(flags);
     const results = ops.map((item) => applyProjectOp(project, item));
     let atlas = null;
@@ -300,6 +320,17 @@ export async function runCLI(argv = process.argv.slice(2)) {
       }
     }
     const outPath = flags.out || '';
+    if (flags['dry-run']) {
+      process.stdout.write(JSON.stringify({
+        dry_run: true,
+        results,
+        atlas,
+        diff: diffProjects(beforeProj, project),
+        summary: getProjectSummary(project),
+        validation: validateProject(project),
+      }, null, 2) + '\n');
+      return 0;
+    }
     const compiled = serializeProjectForPath(project, outPath, existingRaw);
     if (flags.out) {
       writeFileEnsureDir(flags.out, JSON.stringify(compiled, null, 2) + '\n');
@@ -438,12 +469,21 @@ export async function runCLI(argv = process.argv.slice(2)) {
 
   if (cmd === 'create-creature') {
     const template = positionals[1];
-    if (!template) throw new Error('Usage: bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [-o out.geo.json]');
-    const proj = createCreatureTemplate(template, flags.identifier || null);
-    const outJson = JSON.stringify(compileBedrockGeometry(proj), null, 2) + '\n';
+    if (!template) throw new Error('Usage: bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [--params JSON] [--texture-preset NAME] [-o out.geo.json|.bbmodel]');
+    const params = flags.params ? JSON.parse(String(flags.params)) : {};
+    const proj = createCreatureTemplate(template, flags.identifier || null, params);
+    let paintSummary = null;
+    if (flags['texture-preset']) {
+      const painted = applyTexturePreset(proj, { preset: String(flags['texture-preset']) });
+      attachEmbeddedTexturePNG(proj, painted.png, `${proj.identifier}.png`);
+      if (flags['texture-out']) writeFileEnsureDir(flags['texture-out'], painted.png);
+      paintSummary = { preset: painted.preset, ops_applied: painted.ops_applied, zones_painted: painted.zones_painted };
+    }
+    const outObj = serializeProjectForPath(proj, flags.out || '');
+    const outJson = JSON.stringify(outObj, null, 2) + '\n';
     if (flags.out) {
       writeFileEnsureDir(flags.out, outJson);
-      process.stdout.write(JSON.stringify({ saved: flags.out, template, summary: getProjectSummary(proj) }, null, 2) + '\n');
+      process.stdout.write(JSON.stringify({ saved: flags.out, template, params, paint: paintSummary, summary: getProjectSummary(proj) }, null, 2) + '\n');
     } else {
       process.stdout.write(outJson);
     }
@@ -692,9 +732,11 @@ export async function runCLI(argv = process.argv.slice(2)) {
       return mapped ? resolveAnimationByName(list, mapped) : null;
     };
     const baseEnv = flags.env ? JSON.parse(flags.env) : {};
+    const lifeSim = flags['life-sim'] ? JSON.parse(String(flags['life-sim'])) : null;
     const atTime = Number(flags.time ?? 0);
     const built = buildPreviewEnv({
       baseEnv,
+      lifeSim,
       variablePlaceholders: project.variable_placeholders || null,
       preAnimation: preAnim,
       overrideVariables: baseEnv.variable || baseEnv.v || null,
@@ -825,10 +867,12 @@ export async function runCLI(argv = process.argv.slice(2)) {
       const count = Math.max(2, Math.min(16, Number(flags.frames ?? 6)));
       const duration = Number(flags.duration ?? (anim.length > 0 ? anim.length : 1));
       const baseEnv = flags.env ? JSON.parse(flags.env) : {};
+      const lifeSim = flags['life-sim'] ? JSON.parse(String(flags['life-sim'])) : null;
       for (let i = 0; i < count; i++) {
         const t = (duration * i) / count;
         const built = buildPreviewEnv({
           baseEnv,
+          lifeSim,
           variablePlaceholders: project.variable_placeholders || null,
           preAnimation: entPre,
           overrideVariables: baseEnv.variable || baseEnv.v || null,
@@ -913,8 +957,10 @@ export async function runCLI(argv = process.argv.slice(2)) {
             || null;
         })()
       : null;
+    const lifeSim = flags['life-sim'] ? JSON.parse(String(flags['life-sim'])) : null;
     const built = buildPreviewEnv({
       baseEnv,
+      lifeSim,
       variablePlaceholders: animProj.variable_placeholders || null,
       preAnimation: entPre,
       overrideVariables: baseEnv.variable || baseEnv.v || null,

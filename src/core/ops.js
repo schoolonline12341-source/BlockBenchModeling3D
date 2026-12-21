@@ -36,6 +36,7 @@ import { bakeAnimation, easeVectorAt } from './bake.js';
 import { buildBehaviorPackArtifacts } from './behavior-pack.js';
 import { ANIMATION_PRESETS, RIG_SLOT_PRESETS, applyAnimationPreset, buildMobStateController, setupRigSlots } from './mob-presets.js';
 import { CREATURE_TEMPLATES, createCreatureTemplate } from './creature-templates.js';
+import { applyTexturePreset } from './texture-presets.js';
 import { buildClientEntityJSON, buildRenderControllerJSON } from './codecs/client-entity.js';
 import {
   buildAttachableJSON,
@@ -73,11 +74,12 @@ export function parseAnyBedrockJSON(json, opts = {}) {
 }
 
 /**
- * Generate clean starter Bedrock templates (`empty`, `humanoid`, `block`, `crate`, `sword`).
+ * Generate clean starter Bedrock templates (`empty`, `humanoid`, `block`, `crate`, `sword`,
+ * and parameterized creatures: `quadruped`, `dragon`, `bird`, `fish`, `serpent`, `spider`, `small_biped`).
  */
-export function createPresetProject(preset = 'humanoid', identifier = null) {
+export function createPresetProject(preset = 'humanoid', identifier = null, params = {}) {
   if (CREATURE_TEMPLATES.includes(String(preset || '').toLowerCase())) {
-    return createCreatureTemplate(preset, identifier);
+    return createCreatureTemplate(preset, identifier, params || {});
   }
   if (preset === 'empty') {
     const p = createProject({
@@ -458,7 +460,8 @@ function normVec3Anim(val, fallback = 0) {
  */
 export function applyProjectOp(project, op) {
   if (!op || typeof op !== 'object') throw new Error('Operation must be an object');
-  switch (op.type) {
+  const opType = op.type || op.op;
+  switch (opType) {
     case 'add_bone': {
       if (!op.name) throw new Error('add_bone requires `name`');
       if (project.bones.some((b) => b.name.toLowerCase() === String(op.name).toLowerCase())) {
@@ -715,6 +718,186 @@ export function applyProjectOp(project, op) {
       }
       return { cube: targets.length === 1 ? targets[0].name : targets.map((c) => c.name), updated: targets.length, faces };
     }
+    case 'move_cube': {
+      const targetName = op.cube || op.target || op.name;
+      const cube = project.cubes.find((c) => c.name === targetName || c.uuid === op.uuid);
+      if (!cube) throw new Error(`Cube '${targetName || op.uuid}' not found`);
+      const dx = Number(op.dx ?? op.offset?.[0] ?? 0);
+      const dy = Number(op.dy ?? op.offset?.[1] ?? 0);
+      const dz = Number(op.dz ?? op.offset?.[2] ?? 0);
+      cube.from = [cube.from[0] + dx, cube.from[1] + dy, cube.from[2] + dz];
+      cube.to = [cube.to[0] + dx, cube.to[1] + dy, cube.to[2] + dz];
+      if (op.move_origin !== false && Array.isArray(cube.origin)) {
+        cube.origin = [cube.origin[0] + dx, cube.origin[1] + dy, cube.origin[2] + dz];
+      }
+      return cube;
+    }
+    case 'resize_cube': {
+      const targetName = op.cube || op.target || op.name;
+      const cube = project.cubes.find((c) => c.name === targetName || c.uuid === op.uuid);
+      if (!cube) throw new Error(`Cube '${targetName || op.uuid}' not found`);
+      const anchor = op.anchor || 'center';
+      const curSize = [cube.to[0] - cube.from[0], cube.to[1] - cube.from[1], cube.to[2] - cube.from[2]];
+      const deltas = [Number(op.dx ?? 0), Number(op.dy ?? 0), Number(op.dz ?? 0)];
+      const scales = [Number(op.sx ?? op.scale ?? 1), Number(op.sy ?? op.scale ?? 1), Number(op.sz ?? op.scale ?? 1)];
+      for (let i = 0; i < 3; i++) {
+        const nextSize = Math.max(0.01, curSize[i] * scales[i] + deltas[i]);
+        const diff = nextSize - curSize[i];
+        if (anchor === 'min') {
+          cube.to[i] = cube.from[i] + nextSize;
+        } else if (anchor === 'max') {
+          cube.from[i] = cube.to[i] - nextSize;
+        } else {
+          cube.from[i] -= diff / 2;
+          cube.to[i] += diff / 2;
+        }
+      }
+      return cube;
+    }
+    case 'mirror_model': {
+      const axis = String(op.axis || 'x').toLowerCase();
+      const idx = axis === 'z' ? 2 : 0;
+      const mirroredBones = new Map();
+      const mirrorName = (n) => {
+        if (!n) return n;
+        if (/^left([A-Z_])/.test(n)) return n.replace(/^left/, 'right');
+        if (/^right([A-Z_])/.test(n)) return n.replace(/^right/, 'left');
+        if (/_l$/i.test(n)) return n.replace(/_l$/i, '_r');
+        if (/_r$/i.test(n)) return n.replace(/_r$/i, '_l');
+        if (/^l_/.test(n)) return n.replace(/^l_/, 'r_');
+        if (/^r_/.test(n)) return n.replace(/^r_/, 'l_');
+        return `${n}_mirrored`;
+      };
+      const existingBoneNames = new Set((project.bones || []).map((b) => b.name));
+      const newBones = [];
+      for (const b of [...(project.bones || [])]) {
+        if (!/^(left|right)[A-Z_]|(_[lr]|^[lr]_)/i.test(b.name)) continue;
+        const mn = mirrorName(b.name);
+        if (existingBoneNames.has(mn)) continue;
+        const orig = [...(b.origin || [0, 0, 0])];
+        orig[idx] = -orig[idx];
+        const rot = [...(b.rotation || [0, 0, 0])];
+        if (idx === 0) { rot[1] = -rot[1]; rot[2] = -rot[2]; }
+        else { rot[0] = -rot[0]; rot[1] = -rot[1]; }
+        const nb = createBone({ ...b, uuid: undefined, name: mn, parent: mirroredBones.get(b.parent) || (existingBoneNames.has(mirrorName(b.parent)) ? mirrorName(b.parent) : b.parent), origin: orig, rotation: rot, mirror_uv: op.mirror_uv !== false });
+        existingBoneNames.add(mn);
+        mirroredBones.set(b.name, mn);
+        newBones.push(nb);
+      }
+      project.bones.push(...newBones);
+      const existingCubeNames = new Set((project.cubes || []).map((c) => c.name));
+      const newCubes = [];
+      for (const c of [...(project.cubes || [])]) {
+        const shouldMirror = mirroredBones.has(c.bone) || /^(l_|r_|left|right)|_[lr]$/i.test(c.name);
+        if (!shouldMirror) continue;
+        const mcName = mirrorName(c.name);
+        if (existingCubeNames.has(mcName)) continue;
+        const from = [...c.from];
+        const to = [...c.to];
+        const orig = [...(c.origin || [0, 0, 0])];
+        const fOld = from[idx];
+        from[idx] = -to[idx];
+        to[idx] = -fOld;
+        orig[idx] = -orig[idx];
+        const rot = [...(c.rotation || [0, 0, 0])];
+        if (idx === 0) { rot[1] = -rot[1]; rot[2] = -rot[2]; }
+        else { rot[0] = -rot[0]; rot[1] = -rot[1]; }
+        const nc = createCube({
+          ...c,
+          uuid: undefined,
+          name: mcName,
+          bone: mirroredBones.get(c.bone) || (existingBoneNames.has(mirrorName(c.bone)) ? mirrorName(c.bone) : c.bone),
+          from, to, origin: orig, rotation: rot,
+          mirror_uv: op.mirror_uv !== false ? !c.mirror_uv : c.mirror_uv,
+        });
+        existingCubeNames.add(mcName);
+        newCubes.push(nc);
+      }
+      project.cubes.push(...newCubes);
+      return { axis, bones_added: newBones.length, cubes_added: newCubes.length };
+    }
+    case 'merge_cubes': {
+      const names = Array.isArray(op.cubes) ? op.cubes : [];
+      if (names.length < 2) throw new Error('merge_cubes requires `cubes` array with >= 2 names');
+      const nameSet = new Set(names);
+      const found = (project.cubes || []).filter((c) => nameSet.has(c.name) || nameSet.has(c.uuid));
+      if (found.length < 2) throw new Error('merge_cubes matched fewer than 2 cubes');
+      const from = [Math.min(...found.map((c) => c.from[0])), Math.min(...found.map((c) => c.from[1])), Math.min(...found.map((c) => c.from[2]))];
+      const to = [Math.max(...found.map((c) => c.to[0])), Math.max(...found.map((c) => c.to[1])), Math.max(...found.map((c) => c.to[2]))];
+      const merged = createCube({
+        name: op.new_name || `${found[0].name}_merged`,
+        bone: op.bone !== undefined ? op.bone : found[0].bone,
+        from,
+        to,
+        origin: [(from[0] + to[0]) / 2, (from[1] + to[1]) / 2, (from[2] + to[2]) / 2],
+        box_uv: found[0].box_uv !== false,
+      });
+      const removeUuids = new Set(found.map((c) => c.uuid));
+      project.cubes = project.cubes.filter((c) => !removeUuids.has(c.uuid));
+      project.cubes.push(merged);
+      return { merged: merged.name, removed: found.map((c) => c.name), cube: merged };
+    }
+    case 'rotate_face_uv': {
+      const targetName = op.cube || op.target;
+      const targets = op.uuid
+        ? project.cubes.filter((c) => c.uuid === op.uuid)
+        : project.cubes.filter((c) => targetName === '*' || targetName === 'all' || c.name === targetName);
+      if (targets.length === 0) throw new Error(`Cube '${op.uuid || targetName}' not found`);
+      const delta = Number(op.delta ?? op.angle ?? 90);
+      if (!Number.isFinite(delta) || delta % 90 !== 0) throw new Error(`rotate_face_uv delta must be a multiple of 90 (got ${delta})`);
+      const faces = op.face === 'all' ? FACE_NAMES : [op.face];
+      for (const fn of faces) if (!FACE_NAMES.includes(fn)) throw new Error(`Invalid face '${fn}'`);
+      for (const cube of targets) {
+        if (cube.box_uv) bakeBoxUVIntoFaces(cube);
+        if (!cube.faces) cube.faces = createDefaultFaces(getCubeSize(cube, false));
+        for (const fn of faces) {
+          if (!cube.faces[fn]) cube.faces[fn] = createDefaultFaces(getCubeSize(cube, false))[fn];
+          const cur = Number(cube.faces[fn].rotation || 0);
+          cube.faces[fn].rotation = (((cur + delta) % 360) + 360) % 360;
+        }
+      }
+      return { updated: targets.length, faces, delta };
+    }
+    case 'flip_face_uv': {
+      const targetName = op.cube || op.target;
+      const targets = op.uuid
+        ? project.cubes.filter((c) => c.uuid === op.uuid)
+        : project.cubes.filter((c) => targetName === '*' || targetName === 'all' || c.name === targetName);
+      if (targets.length === 0) throw new Error(`Cube '${op.uuid || targetName}' not found`);
+      const axis = String(op.axis || 'u').toLowerCase();
+      if (!['u', 'v', 'both', 'x', 'y'].includes(axis)) throw new Error(`Invalid flip axis '${axis}'`);
+      const flipU = axis === 'u' || axis === 'x' || axis === 'both';
+      const flipV = axis === 'v' || axis === 'y' || axis === 'both';
+      const faces = op.face === 'all' ? FACE_NAMES : [op.face];
+      for (const fn of faces) if (!FACE_NAMES.includes(fn)) throw new Error(`Invalid face '${fn}'`);
+      for (const cube of targets) {
+        if (cube.box_uv) bakeBoxUVIntoFaces(cube);
+        if (!cube.faces) cube.faces = createDefaultFaces(getCubeSize(cube, false));
+        for (const fn of faces) {
+          if (!cube.faces[fn]) cube.faces[fn] = createDefaultFaces(getCubeSize(cube, false))[fn];
+          const f = cube.faces[fn];
+          const uvs = Array.isArray(f.uv) ? [...f.uv] : [0, 0];
+          const sz = Array.isArray(f.uv_size) ? [...f.uv_size] : [1, 1];
+          if (flipU) { uvs[0] += sz[0]; sz[0] = -sz[0]; }
+          if (flipV) { uvs[1] += sz[1]; sz[1] = -sz[1]; }
+          f.uv = uvs;
+          f.uv_size = sz;
+        }
+      }
+      return { updated: targets.length, faces, axis };
+    }
+    case 'apply_texture_preset':
+    case 'paint_creature': {
+      const baseTex = extractEmbeddedTexturePNG(project);
+      const res = applyTexturePreset(project, {
+        preset: op.preset,
+        palette: op.palette,
+        material: op.material,
+        baseTexture: baseTex ? decodePNG(baseTex) : null,
+      });
+      attachEmbeddedTexturePNG(project, res.png, `${project.identifier || 'creature'}.png`);
+      return { preset: res.preset, ops_applied: res.ops_applied, zones_painted: res.zones_painted, bytes: res.png.length };
+    }
     case 'transform_model': {
       const scale = Number(op.scale ?? 1);
       const translate = Array.isArray(op.translate) ? op.translate.map(Number) : [0, 0, 0];
@@ -924,6 +1107,141 @@ export function applyProjectOp(project, op) {
     }
     case 'add_state_controller': {
       return buildMobStateController(project, op);
+    }
+    case 'update_animation': {
+      const rawName = String(op.name || op.animation || '');
+      const fullName = rawName.startsWith('animation.') ? rawName : `animation.${rawName}`;
+      const anim = (project.animations || []).find((a) => a.name === rawName || a.name === fullName);
+      if (!anim) throw new Error(`Animation '${rawName}' not found`);
+      if (op.new_name) anim.name = String(op.new_name);
+      if (op.loop !== undefined) {
+        anim.loop = op.loop === true ? 'loop' : (op.loop === 'hold_on_last_frame' ? 'hold_on_last_frame' : (op.loop === 'loop' ? 'loop' : 'once'));
+      }
+      if (op.length !== undefined) {
+        anim.length = Number(op.length);
+        anim.length_explicit = anim.length > 0;
+      }
+      if (op.start_delay !== undefined) anim.start_delay = op.start_delay;
+      if (op.loop_delay !== undefined) anim.loop_delay = op.loop_delay;
+      if (op.anim_time_update !== undefined) anim.anim_time_update = op.anim_time_update;
+      if (op.blend_weight !== undefined) anim.blend_weight = op.blend_weight;
+      if (op.override_previous_animation !== undefined || op.override !== undefined) {
+        anim.override = Boolean(op.override_previous_animation ?? op.override);
+      }
+      return anim;
+    }
+    case 'update_keyframe': {
+      const rawName = String(op.animation || op.name || '');
+      const fullName = rawName.startsWith('animation.') ? rawName : `animation.${rawName}`;
+      const anim = (project.animations || []).find((a) => a.name === rawName || a.name === fullName);
+      if (!anim) throw new Error(`Animation '${rawName}' not found`);
+      const channel = op.channel || 'rotation';
+      const arr = anim.bones[op.bone]?.channels?.[channel];
+      if (!Array.isArray(arr)) throw new Error(`No keyframes on '${op.bone}.${channel}' in '${anim.name}'`);
+      const targetTime = Number(op.time);
+      const kf = arr.find((k) => Math.abs(k.time - targetTime) < 1e-6);
+      if (!kf) throw new Error(`Keyframe at t=${targetTime} not found on '${op.bone}.${channel}'`);
+      const def = channel === 'scale' ? 1 : 0;
+      if (op.new_time !== undefined) kf.time = Number(op.new_time);
+      if (op.value !== undefined) {
+        kf.pre = normVec3Anim(op.value, def);
+        kf.post = normVec3Anim(op.value, def);
+      }
+      if (op.pre !== undefined) kf.pre = normVec3Anim(op.pre, def);
+      if (op.post !== undefined) kf.post = normVec3Anim(op.post, def);
+      if (op.interpolation !== undefined) kf.interpolation = op.interpolation;
+      arr.sort((a, b) => a.time - b.time);
+      if (kf.time > anim.length) anim.length = kf.time;
+      return kf;
+    }
+    case 'remove_animation_controller': {
+      const rawName = String(op.name || op.controller || '');
+      const fullName = rawName.startsWith('controller.animation.') ? rawName : `controller.animation.${rawName}`;
+      const list = project.animation_controllers || [];
+      const idx = list.findIndex((c) => c.name === rawName || c.name === fullName);
+      if (idx === -1) throw new Error(`Animation controller '${rawName}' not found`);
+      const [removed] = list.splice(idx, 1);
+      return { removed: removed.name };
+    }
+    case 'remove_controller_state': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const idx = (ctrl.states || []).findIndex((s) => s.name === op.state);
+      if (idx === -1) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      const [removed] = ctrl.states.splice(idx, 1);
+      return { removed: removed.name, controller: ctrl.name };
+    }
+    case 'update_controller_state': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const state = (ctrl.states || []).find((s) => s.name === op.state);
+      if (!state) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      if (op.new_name) state.name = String(op.new_name);
+      if (Array.isArray(op.animations)) state.animations = structuredClone(op.animations);
+      if (Array.isArray(op.transitions)) state.transitions = structuredClone(op.transitions);
+      if (Array.isArray(op.on_entry)) state.on_entry = structuredClone(op.on_entry);
+      if (Array.isArray(op.on_exit)) state.on_exit = structuredClone(op.on_exit);
+      if (Array.isArray(op.sound_effects)) state.sound_effects = structuredClone(op.sound_effects);
+      if (Array.isArray(op.particle_effects)) state.particle_effects = structuredClone(op.particle_effects);
+      if (op.blend_transition !== undefined) state.blend_transition = typeof op.blend_transition === 'number' ? op.blend_transition : null;
+      if (op.blend_via_shortest_path !== undefined) state.blend_via_shortest_path = typeof op.blend_via_shortest_path === 'boolean' ? op.blend_via_shortest_path : null;
+      if (op.variables !== undefined) state.variables = op.variables && typeof op.variables === 'object' ? structuredClone(op.variables) : null;
+      return state;
+    }
+    case 'add_transition': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const state = (ctrl.states || []).find((s) => s.name === op.state);
+      if (!state) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      if (!Array.isArray(state.transitions)) state.transitions = [];
+      const to = String(op.to || op.target || '');
+      if (!to) throw new Error('add_transition requires `to` state name');
+      const cond = String(op.condition ?? '1.0');
+      const entry = { [to]: cond };
+      state.transitions.push(entry);
+      return { controller: ctrl.name, state: state.name, transition: entry };
+    }
+    case 'remove_transition': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const state = (ctrl.states || []).find((s) => s.name === op.state);
+      if (!state) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      if (!Array.isArray(state.transitions)) return { removed: 0 };
+      const before = state.transitions.length;
+      if (typeof op.index === 'number') {
+        state.transitions.splice(op.index, 1);
+      } else {
+        const to = String(op.to || op.target || '');
+        state.transitions = state.transitions.filter((t) => !(t && typeof t === 'object' && Object.prototype.hasOwnProperty.call(t, to)));
+      }
+      return { removed: before - state.transitions.length };
+    }
+    case 'add_state_animation': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const state = (ctrl.states || []).find((s) => s.name === op.state);
+      if (!state) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      if (!Array.isArray(state.animations)) state.animations = [];
+      const animAlias = String(op.animation || op.name || '');
+      if (!animAlias) throw new Error('add_state_animation requires `animation`');
+      const entry = op.condition ? { [animAlias]: String(op.condition) } : animAlias;
+      state.animations.push(entry);
+      return { controller: ctrl.name, state: state.name, added: entry };
+    }
+    case 'remove_state_animation': {
+      const ctrl = (project.animation_controllers || []).find((c) => c.name === op.controller);
+      if (!ctrl) throw new Error(`Animation controller '${op.controller}' not found`);
+      const state = (ctrl.states || []).find((s) => s.name === op.state);
+      if (!state) throw new Error(`State '${op.state}' not found in '${op.controller}'`);
+      if (!Array.isArray(state.animations)) return { removed: 0 };
+      const target = String(op.animation || op.name || '');
+      const before = state.animations.length;
+      state.animations = state.animations.filter((a) => {
+        if (typeof a === 'string') return a !== target;
+        if (a && typeof a === 'object') return !Object.prototype.hasOwnProperty.call(a, target);
+        return true;
+      });
+      return { removed: before - state.animations.length };
     }
     case 'pack_uv':
       return packUVAtlas(project, op);
@@ -1211,8 +1529,8 @@ export function applyProjectOp(project, op) {
       if (op.box_uv !== undefined) project.box_uv = Boolean(op.box_uv);
       return { identifier: project.identifier, format: project.format };
     }
-    default:
-      throw new Error(`Unknown operation type '${op.type}'`);
+      default:
+        throw new Error(`Unknown operation type '${op.type || op.op}'`);
   }
 }
 
