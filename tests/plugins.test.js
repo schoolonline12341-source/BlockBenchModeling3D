@@ -227,6 +227,8 @@ test('plugins: smoke test all 21 opt-in plugins end-to-end', async () => {
 
   // 1. minecraft_entity_wizard
   const wiz = await runPluginAction('minecraft_entity_wizard', 'scaffold_entity', { name: 'moss_hound', template: 'quadruped' }, ['minecraft_entity_wizard']);
+  assert.equal(wiz.result.identifier, 'custom:moss_hound');
+  assert.equal(wiz.result.template, 'quadruped');
   assert.ok(wiz.result.file_count > 10);
   assert.equal(wiz.result.valid, true);
 

@@ -14,10 +14,11 @@ export default {
     scaffold_entity(input = {}) {
       const name = String(input.name || '').trim();
       if (!name) throw new Error('minecraft_entity_wizard:scaffold_entity requires `name`');
+      const template = input.template || 'quadruped';
       const mob = createMobProject({
         name,
         namespace: input.namespace || 'custom',
-        template: input.template || 'quadruped',
+        template,
         archetype: input.archetype || 'passive',
         movement: input.movement || 'walk',
         texturePreset: input.texture_preset || undefined,
@@ -30,8 +31,8 @@ export default {
       const validation = validateFullPack(pack.artifacts);
       return {
         name: mob.name,
-        identifier: mob.identifier,
-        template: mob.template,
+        identifier: mob.entityIdentifier,
+        template,
         archetype: mob.archetype,
         movement: mob.movement,
         files: Object.keys(pack.artifacts),
