@@ -120,11 +120,11 @@ function printHelp() {
 
 Usage:
   bedrock-bb capabilities
-  bedrock-bb preset <empty|humanoid|block|crate|sword> [--identifier NAME] [-o out.geo.json] (block is for bedrock_block; others are entity bedrock models)
-  bedrock-bb create [--preset empty|humanoid|block|crate|sword] [--identifier NAME] [--format bedrock|bedrock_block] [--texture-size WxH] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [--paint-file paint.json --paint-out tex.png] [-o out.geo.json]
+  bedrock-bb preset <empty|humanoid|block|crate|sword|quadruped|dragon|bird|fish|serpent|spider|small_biped> [--identifier NAME] [-o out.geo.json] (block is for bedrock_block; others are entity bedrock models)
+  bedrock-bb create [--preset empty|humanoid|block|crate|sword|quadruped|dragon|bird|fish|serpent|spider|small_biped] [--params JSON] [--texture-preset NAME] [--identifier NAME] [--format bedrock|bedrock_block] [--texture-size WxH] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [--paint-file paint.json --paint-out tex.png] [--dry-run] [-o out.geo.json]
   bedrock-bb info <file.json> [--geometry NAME | --geo-index N]
   bedrock-bb validate <file.json> [--strict] [--json]
-  bedrock-bb edit <file.json> [--geometry NAME | --geo-index N] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [-o out.geo.json]
+  bedrock-bb edit <file.json> [--geometry NAME | --geo-index N] [--ops-file ops.json] [--op '<json>'] [--pack-uv] [--dry-run] [-o out.geo.json]
   bedrock-bb paint <file.json|.bbmodel> [--base tex.png] [--ops-file paint.json] [--op '<json>'] [--embed-into model.bbmodel] -o out.png
   bedrock-bb texture-info <file.json|.bbmodel> [--texture tex.png]
   bedrock-bb pack-uv <file.json|.bbmodel> [--mode box_uv|per_face] [--padding N] [--texture tex.png] [--texture-out out.png] [--no-remap-texture] [-o out.geo.json|out.bbmodel]
@@ -134,15 +134,15 @@ Usage:
   bedrock-bb index-rp <rp-dir> [--links] [-o manifest.json]
   bedrock-bb texture-template <file.json|.bbmodel> -o sheet.png [--scale N]
   bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
-  bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--env '{}']
+  bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}']
   bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--geometry NAME | --geo-index N] [--texture tex.png] [--pack-uv] [--ascii] [-o out]
   bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--with-assets] [--runtime-only] [--mcaddon out.mcaddon] [--with-test-fn] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--mob-config config.json] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
   bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--with-test-fn]
   bedrock-bb validate-pack <dir> [--target-version 1.21.0]
-  bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [--identifier NAME] -o out.geo.json
+  bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [--identifier NAME] [--params JSON] [--texture-preset NAME] [--texture-out tex.png] -o out.geo.json|.bbmodel
   bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only]
-  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--time SEC]
-  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
+  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--time SEC]
+  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
   bedrock-bb diff <a.json> <b.json>
   bedrock-bb serve [--host 127.0.0.1|0.0.0.0] [--port 8080] [--auth-token TOKEN | --token-file FILE | --generate-token | --unsafe-no-auth] [--allowed-hosts a,b] [--allowed-origins a,b] [--workspace DIR] [--api-only] [--rate-limit N]

@@ -13,6 +13,7 @@ import { buildPreviewEnv } from '../src/core/preview-env.js';
 import { RIG_SLOT_PRESETS, setupRigSlots } from '../src/core/mob-presets.js';
 import { loadMobProjectFromDir, editMobProject, exportMobProject } from '../src/core/mob-project.js';
 import { validateFullPack } from '../src/core/pack-validator.js';
+import { validateProject } from '../src/core/validator.js';
 import { decodePNG } from '../src/core/png.js';
 import { renderContactSheetPNG } from '../src/core/renderer.js';
 
@@ -388,10 +389,36 @@ test('v1.9 P2: deeper pack validator cross-refs, fix hints, dry-run diff, and op
     ], { encoding: 'utf8' });
     assert.ok(readFileSync(lifePng).length > 100);
 
-    // Capabilities exposes op_schemas for new ops
+    // Capabilities exposes op_schemas for every geometry & animation op, and paint_op_schemas for every paint op
     const caps = getCapabilities();
-    for (const k of ['move_cube', 'resize_cube', 'mirror_model', 'merge_cubes', 'rotate_face_uv', 'flip_face_uv', 'paint_creature', 'add_transition', 'update_controller_state', 'update_animation', 'update_keyframe']) {
-      assert.ok(caps.op_schemas?.[k], `missing op_schemas.${k}`);
+    for (const k of [...Object.keys(caps.geometry_ops), ...Object.keys(caps.animation_ops)]) {
+      const schema = caps.op_schemas?.[k];
+      assert.ok(schema && schema.type === 'object' && Array.isArray(schema.required) && schema.properties, `missing/invalid op_schemas.${k}`);
+      assert.equal(schema.properties.type?.const, k, `op_schemas.${k}.properties.type.const mismatch`);
+    }
+    for (const k of Object.keys(caps.paint_ops)) {
+      const schema = caps.paint_op_schemas?.[k];
+      assert.ok(schema && schema.type === 'object' && Array.isArray(schema.required) && schema.properties, `missing/invalid paint_op_schemas.${k}`);
+      assert.equal(schema.properties.type?.const, k, `paint_op_schemas.${k}.properties.type.const mismatch`);
+    }
+
+    // CLI --help advertises --params, --texture-preset, --dry-run, and --life-sim
+    const help = execFileSync(process.execPath, [CLI, '--help'], { encoding: 'utf8' });
+    assert.ok(help.includes('--params'), 'CLI --help missing --params');
+    assert.ok(help.includes('--texture-preset'), 'CLI --help missing --texture-preset');
+    assert.ok(help.includes('--dry-run'), 'CLI --help missing --dry-run');
+    assert.ok(help.includes('--life-sim'), 'CLI --help missing --life-sim');
+
+    // Project-level validator.js issues all include actionable fix hints
+    const brokenProj = createPresetProject('empty', 'bad!id');
+    brokenProj.is_attachable = true;
+    brokenProj.bones.push({ name: 'child', parent: 'ghost_parent', origin: [0, 0, 0], rotation: [0, 0, 0], binding: 'math.sin(' });
+    brokenProj.cubes.push({ name: 'neg', bone: 'ghost_bone', from: [2, 2, 2], to: [0, 0, 0], origin: [0, 0, 0], rotation: [0, 0, 0], box_uv: true });
+    brokenProj.animation_controllers = [{ name: 'bad_ctrl', initial_state: 'missing', states: [{ name: 'idle', animations: [], transitions: [{ nope: '1+' }], on_entry: [], on_exit: [] }] }];
+    const projReport = validateProject(brokenProj);
+    assert.ok(projReport.issues.length >= 6);
+    for (const issue of projReport.issues) {
+      assert.ok(typeof issue.fix === 'string' && issue.fix.length > 0, `validator.js issue '${issue.check}' missing fix hint`);
     }
   } finally {
     rmSync(dir, { recursive: true, force: true });

@@ -1,5 +1,6 @@
 /**
  * Bedrock Model Validator (recreating Blockbench's Bedrock Validator checks headlessly).
+ * Every issue includes an actionable `fix` hint alongside `check`, `severity`, `target`, and `message`.
  * Checks:
  * - identifier format & bone naming (`[\w.-]+`)
  * - duplicate bone names, missing parents, parent hierarchy cycles
@@ -44,6 +45,7 @@ function checkBlockSizeLimit(project) {
         severity: 'error',
         target: cube.name,
         message: `Cube '${cube.name}' exceeds Bedrock Block 30x30x30 world-space bounds ([-22..22, -14..30, -22..22]).`,
+        fix: `Move or shrink cube '${cube.name}' (move_cube / resize_cube) so all rotated corners stay within [-22..22, -14..30, -22..22], or use format 'bedrock' for entities.`,
       });
     }
   }
@@ -72,6 +74,7 @@ function checkBlockSizeLimit(project) {
         severity: 'error',
         target: project.identifier,
         message: `Total Bedrock Block span [${span.map((n) => n.toFixed(2)).join(', ')}] exceeds maximum 30x30x30 units.`,
+        fix: 'Scale the model down with transform_model so its total span fits within 30x30x30 units, or switch format to bedrock.',
       });
     }
   }
@@ -88,6 +91,7 @@ export function validateProject(project, opts = {}) {
       severity: 'warning',
       target: project.identifier || '(empty)',
       message: `Identifier '${project.identifier}' should match ${NODE_NAME_RE}.`,
+      fix: 'Call set_meta with an identifier using only letters, digits, underscores, dots, or hyphens.',
     });
   }
 
@@ -97,6 +101,7 @@ export function validateProject(project, opts = {}) {
       severity: 'error',
       target: 'description',
       message: `Texture dimensions must be positive integers (got ${project.texture_width}x${project.texture_height}).`,
+      fix: 'Call set_meta with positive integer texture_width and texture_height (e.g. 64x64).',
     });
   }
 
@@ -110,6 +115,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: bone.name,
         message: `Bone '${bone.name}' contains characters outside [a-zA-Z0-9_.-].`,
+        fix: `Rename bone '${bone.name}' with rename_bones or update_bone using only [a-zA-Z0-9_.-].`,
       });
     }
     if (boneMap.has(key)) {
@@ -118,6 +124,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: bone.name,
         message: `Duplicate bone name '${bone.name}' (case-insensitive collision).`,
+        fix: `Rename or remove the duplicate bone '${bone.name}' so every bone name is case-insensitively unique.`,
       });
     } else {
       boneMap.set(key, bone);
@@ -130,6 +137,7 @@ export function validateProject(project, opts = {}) {
           severity: 'error',
           target: bone.name,
           message: `Invalid Molang in bone '${bone.name}' binding: ${res.error}`,
+          fix: `Fix the Molang syntax in bone '${bone.name}' binding (e.g. "q.item_slot_to_bone_name(c.item_slot)").`,
         });
       }
     }
@@ -142,6 +150,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: bone.name,
         message: `Bone '${bone.name}' references missing parent '${bone.parent}'.`,
+        fix: `Add bone '${bone.parent}' with add_bone or reparent '${bone.name}' to an existing bone (or null) via update_bone.`,
       });
     }
     // Cycle detection
@@ -155,6 +164,7 @@ export function validateProject(project, opts = {}) {
           severity: 'error',
           target: bone.name,
           message: `Bone hierarchy cycle detected involving '${bone.name}' and '${curr.name}'.`,
+          fix: `Break the parent cycle by setting parent to null or an acyclic ancestor on '${bone.name}' or '${curr.name}' via update_bone.`,
         });
         break;
       }
@@ -170,6 +180,7 @@ export function validateProject(project, opts = {}) {
       severity: 'warning',
       target: project.identifier,
       message: `Attachable model has no bone binding defined (consider 'q.item_slot_to_bone_name(c.item_slot)' on a root bone).`,
+      fix: `Set binding: "q.item_slot_to_bone_name(c.item_slot)" on the root bone using update_bone.`,
     });
   }
 
@@ -183,6 +194,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: cube.name,
         message: `Cube '${cube.name}' references missing bone '${cube.bone}'.`,
+        fix: `Add bone '${cube.bone}' with add_bone or reassign cube '${cube.name}' to an existing bone via update_cube.`,
       });
     }
     const size = getCubeSize(cube, false);
@@ -192,6 +204,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: cube.name,
         message: `Cube '${cube.name}' has negative size [${size.join(', ')}].`,
+        fix: `Ensure from[i] <= to[i] on every axis for cube '${cube.name}' via update_cube.`,
       });
     }
 
@@ -203,6 +216,7 @@ export function validateProject(project, opts = {}) {
             severity: 'warning',
             target: cube.name,
             message: `Box UV cube '${cube.name}' has fractional size [${size.map((n) => n.toFixed(3)).join(', ')}]; Bedrock floors Box UV dimensions.`,
+            fix: `Run snap_to_grid with grid: 1, or switch cube '${cube.name}' to per-face UV via set_cube_uv_mode (box_uv: false).`,
           });
           break;
         }
@@ -221,6 +235,7 @@ export function validateProject(project, opts = {}) {
               severity: 'warning',
               target: `${cube.name}.${fn}`,
               message: `Face '${fn}' on cube '${cube.name}' has zero-area UV size [${f.uv_size.join(', ')}].`,
+              fix: `Assign non-zero uv_size via set_face_uv on '${cube.name}.${fn}', or disable the face (enabled: false).`,
             });
           }
         }
@@ -231,6 +246,7 @@ export function validateProject(project, opts = {}) {
             severity: 'error',
             target: `${cube.name}.${fn}`,
             message: `Face '${fn}' on cube '${cube.name}' has invalid uv_rotation ${rot} (must be 0, 90, 180, or 270).`,
+            fix: `Set rotation to 0, 90, 180, or 270 on '${cube.name}.${fn}' via set_face_uv.`,
           });
         }
         const uMin = Math.min(f.uv[0], f.uv[0] + f.uv_size[0]);
@@ -243,6 +259,7 @@ export function validateProject(project, opts = {}) {
             severity: 'warning',
             target: `${cube.name}.${fn}`,
             message: `Face '${fn}' UV rect [${uMin},${vMin}..${uMax},${vMax}] exceeds texture (${project.texture_width}x${project.texture_height}).`,
+            fix: 'Run pack_uv or enlarge texture_width/texture_height with set_meta so all face UVs fit inside the atlas.',
           });
         }
       }
@@ -256,6 +273,7 @@ export function validateProject(project, opts = {}) {
         severity: 'info',
         target: name,
         message: `${cnt} cubes share the name '${name}'; unique names make AI painting and editing unambiguous.`,
+        fix: `Give each '${name}' cube a unique new_name via update_cube.`,
       });
     }
   }
@@ -283,6 +301,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: nul.name,
         message: `Null object '${nul.name}' references missing bone '${nul.bone}'. It is omitted from exported .geo.json.`,
+        fix: `Add bone '${nul.bone}' with add_bone or remove/re-attach null object '${nul.name}'.`,
       });
     }
     registerLocatorKey(nul, `_null_${nul.name}`);
@@ -295,6 +314,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: tm.name || tm.texture_name,
         message: `Texture mesh '${tm.name || tm.texture_name}' references missing bone '${tm.bone}'. It is omitted from exported .geo.json.`,
+        fix: `Add bone '${tm.bone}' with add_bone or remove/re-attach texture mesh '${tm.name || tm.texture_name}'.`,
       });
     }
   }
@@ -306,6 +326,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: loc.name,
         message: `Locator '${loc.name}' references missing bone '${loc.bone}'. It is omitted from exported .geo.json.`,
+        fix: `Add bone '${loc.bone}' with add_bone or update locator '${loc.name}' to reference an existing bone via update_locator.`,
       });
     }
     registerLocatorKey(loc, loc.name);
@@ -319,6 +340,7 @@ export function validateProject(project, opts = {}) {
           severity: 'warning',
           target: outKey,
           message: `Locator key '${outKey}' is written ${count} times on bone '${bLabel}' — earlier locators on that bone are overwritten in exported bone.locators (includes '_null_<name>' keys from null_objects).`,
+          fix: `Rename or remove duplicate locator/null key '${outKey}' on bone '${bLabel}' so each locator key on a bone is unique.`,
         });
       }
     }
@@ -332,6 +354,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: 'display_transforms',
         message: 'display_transforms (item_display_transforms) is an item/block display feature and is omitted on default entity geometries; remove it from entity models or use format bedrock_block.',
+        fix: 'Remove display_transforms with remove_display_transform, or set format to bedrock_block via set_meta.',
       });
     }
     if ((project.bounding_boxes || []).some((b) => b.export !== false)) {
@@ -340,6 +363,7 @@ export function validateProject(project, opts = {}) {
         severity: 'info',
         target: 'bounding_boxes',
         message: 'bounding_boxes are voxel_shape/.bbmodel bounding volumes, not entity collision boxes (entity hitboxes live in behavior pack minecraft:collision_box) and are not exported into .geo.json or rendered.',
+        fix: 'Move entity hitboxes into behavior pack minecraft:collision_box, or remove unused bounding_boxes with remove_bounding_box.',
       });
     }
   }
@@ -353,6 +377,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: 'uv_atlas',
         message: `${out_of_bounds_pixels} Box UV pixel(s) fall outside texture bounds (${project.texture_width}x${project.texture_height}).`,
+        fix: 'Run pack_uv (mode: "box_uv") to repack all cubes inside the texture atlas.',
       });
     }
     if (overlaps.length > 0) {
@@ -362,6 +387,7 @@ export function validateProject(project, opts = {}) {
         severity: 'info',
         target: 'uv_atlas',
         message: `Detected ${overlaps.length}+ overlapping Box UV pixels (may be intentional mirroring): ${sample}`,
+        fix: 'Run pack_uv (mode: "box_uv", padding: 1) if the overlap is unintentional.',
       });
     }
   }
@@ -379,6 +405,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: tex.name,
         message: `Texture '${tex.name}' should contain only lowercase ASCII letters, digits, '_', '-', '.', or '/'.`,
+        fix: `Rename texture '${tex.name}' to lowercase snake_case matching [a-z0-9_./-]+.`,
       });
     }
   }
@@ -392,6 +419,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: anim.name,
         message: `Animation '${anim.name}' should use the Bedrock 'animation.<identifier>' prefix.`,
+        fix: `Rename '${anim.name}' to 'animation.${anim.name}' via update_animation.`,
       });
     }
     for (const field of ['anim_time_update', 'blend_weight', 'start_delay', 'loop_delay']) {
@@ -403,6 +431,7 @@ export function validateProject(project, opts = {}) {
             severity: 'error',
             target: `${anim.name}.${field}`,
             message: `Invalid Molang in ${anim.name}.${field}: ${res.error}`,
+            fix: `Fix the Molang expression in ${anim.name}.${field} via update_animation.`,
           });
         }
       }
@@ -414,6 +443,7 @@ export function validateProject(project, opts = {}) {
           severity: 'warning',
           target: `${anim.name}.${bName}`,
           message: `Animation '${anim.name}' targets bone '${bName}' which does not exist in model.`,
+          fix: `Add bone '${bName}' with add_bone, or remove/rename the track inside animation '${anim.name}'.`,
         });
       }
       for (const [ch, kfs] of Object.entries(b.channels || {})) {
@@ -424,6 +454,7 @@ export function validateProject(project, opts = {}) {
             severity: 'warning',
             target: `${anim.name}.${bName}.${ch}`,
             message: `Channel '${ch}' on bone '${bName}' uses non-standard interpolation '${badModes.join(', ')}' (supported: linear, catmullrom, step, bezier; bezier is baked to linear on Bedrock export).`,
+            fix: `Update keyframes on '${anim.name}.${bName}.${ch}' via update_keyframe to use 'linear', 'catmullrom', or 'step'.`,
           });
         }
         if (kfs.some((k) => k.interpolation === 'bezier')) {
@@ -432,6 +463,7 @@ export function validateProject(project, opts = {}) {
             severity: 'warning',
             target: `${anim.name}.${bName}.${ch}`,
             message: `Bezier keyframes on '${bName}.${ch}' are not valid in Bedrock actor_animation:1.8.0 and will be baked to linear keyframes on export.`,
+            fix: `Run bake_animation on '${anim.name}' (or switch to catmullrom/linear) for explicit Bedrock keyframe control.`,
           });
         }
         if (kfs.some((k) => k.interpolation === 'catmullrom')) {
@@ -441,6 +473,7 @@ export function validateProject(project, opts = {}) {
               severity: 'warning',
               target: `${anim.name}.${bName}.${ch}`,
               message: `Catmull-Rom channel '${ch}' on bone '${bName}' has fewer than 3 keyframes; endpoints may interpolate unexpectedly.`,
+              fix: `Add at least 3 keyframes on '${bName}.${ch}' or switch interpolation to 'linear' via update_keyframe.`,
             });
           }
           const hasMolang = kfs.some((k) => [...(k.pre || []), ...(k.post || [])].some((v) => typeof v === 'string' && !Number.isFinite(Number(v))));
@@ -450,6 +483,7 @@ export function validateProject(project, opts = {}) {
               severity: 'warning',
               target: `${anim.name}.${bName}.${ch}`,
               message: `Catmull-Rom channel '${ch}' on bone '${bName}' mixes non-numeric Molang expressions with catmullrom interpolation.`,
+              fix: `Use 'linear' interpolation for Molang-driven keyframes on '${bName}.${ch}', or bake numeric values via bake_animation.`,
             });
           }
         }
@@ -463,6 +497,7 @@ export function validateProject(project, opts = {}) {
                   severity: 'error',
                   target: `${anim.name}.${bName}.${ch}@${kf.time}`,
                   message: `Invalid Molang expression '${expr}': ${res.error}`,
+                  fix: `Fix the Molang expression at t=${kf.time} on '${anim.name}.${bName}.${ch}' via update_keyframe.`,
                 });
               }
             }
@@ -478,6 +513,7 @@ export function validateProject(project, opts = {}) {
             severity: 'error',
             target: `${anim.name}.sound_effects@${tk}`,
             message: `Sound effect entry at '${tk}' must define a non-empty string 'effect'.`,
+            fix: `Specify a non-empty sound effect alias string at t=${tk} in '${anim.name}'.`,
           });
         }
       }
@@ -490,6 +526,7 @@ export function validateProject(project, opts = {}) {
             severity: 'error',
             target: `${anim.name}.particle_effects@${tk}`,
             message: `Particle effect entry at '${tk}' must define a non-empty string 'effect'.`,
+            fix: `Specify a non-empty particle effect alias string at t=${tk} in '${anim.name}'.`,
           });
         } else if (typeof p.pre_effect_script === 'string' && p.pre_effect_script.trim()) {
           const res = validateMolang(p.pre_effect_script);
@@ -499,6 +536,7 @@ export function validateProject(project, opts = {}) {
               severity: 'error',
               target: `${anim.name}.particle_effects@${tk}`,
               message: `Invalid Molang in particle pre_effect_script: ${res.error}`,
+              fix: `Fix the Molang syntax in pre_effect_script at t=${tk} in '${anim.name}'.`,
             });
           }
         }
@@ -514,6 +552,7 @@ export function validateProject(project, opts = {}) {
               severity: 'error',
               target: `${anim.name}.timeline@${tk}`,
               message: `Invalid Molang in timeline script: ${res.error}`,
+              fix: `Fix the Molang syntax in timeline script at t=${tk} in '${anim.name}'.`,
             });
           }
         }
@@ -529,6 +568,7 @@ export function validateProject(project, opts = {}) {
         severity: 'warning',
         target: ctrl.name,
         message: `Animation controller '${ctrl.name}' should use the Bedrock 'controller.animation.<identifier>' prefix.`,
+        fix: `Rename controller '${ctrl.name}' to 'controller.animation.${ctrl.name}'.`,
       });
     }
     const stateNames = new Set((ctrl.states || []).map((s) => s.name));
@@ -538,6 +578,7 @@ export function validateProject(project, opts = {}) {
         severity: 'error',
         target: `${ctrl.name}.initial_state`,
         message: `Controller '${ctrl.name}' initial_state '${ctrl.initial_state}' does not match any defined state.`,
+        fix: `Add state '${ctrl.initial_state}' via add_controller_state or set initial_state to one of: ${[...stateNames].join(', ')}.`,
       });
     }
     for (const s of ctrl.states || []) {
@@ -552,6 +593,7 @@ export function validateProject(project, opts = {}) {
                   severity: 'error',
                   target: `${ctrl.name}.${s.name}.animations.${animName}`,
                   message: `Invalid animation blend condition Molang '${cond}': ${res.error}`,
+                  fix: `Fix the Molang condition on animation '${animName}' in state '${s.name}' via update_controller_state.`,
                 });
               }
             }
@@ -568,6 +610,7 @@ export function validateProject(project, opts = {}) {
                 severity: 'error',
                 target: `${ctrl.name}.${s.name}.${hook}`,
                 message: `Invalid ${hook} Molang '${expr}': ${res.error}`,
+                fix: `Fix the Molang expression in ${hook} of state '${s.name}' via update_controller_state.`,
               });
             }
           }
@@ -582,6 +625,7 @@ export function validateProject(project, opts = {}) {
                 severity: 'error',
                 target: `${ctrl.name}.${s.name}->${targetState}`,
                 message: `Transition target state '${targetState}' does not exist in controller '${ctrl.name}'.`,
+                fix: `Add state '${targetState}' with add_controller_state or remove the broken transition via remove_transition.`,
               });
             }
             if (typeof cond === 'string') {
@@ -592,6 +636,7 @@ export function validateProject(project, opts = {}) {
                   severity: 'error',
                   target: `${ctrl.name}.${s.name}->${targetState}`,
                   message: `Invalid transition Molang '${cond}': ${res.error}`,
+                  fix: `Fix the transition Molang condition for '${s.name}' -> '${targetState}' (remove_transition + add_transition).`,
                 });
               }
             }
