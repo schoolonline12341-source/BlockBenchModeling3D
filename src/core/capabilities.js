@@ -30,7 +30,17 @@ export function getCapabilities() {
     faces: FACE_NAMES,
     display_slots: DISPLAY_SLOTS,
     camera_presets: Object.keys(CAMERA_PRESETS),
-    render_modes: ['shaded', 'textured', 'wireframe', 'normals', 'uv_heatmap'],
+    render_modes: ['shaded', 'textured', 'lit', 'wireframe', 'normals', 'uv_heatmap'],
+    render_engines: ['software', 'blender'],
+    texture_filters: ['nearest', 'bilinear'],
+    ssaa_options: [1, 2, 4],
+    rp_assets_defaults: {
+      sounds: false,
+      particles: [],
+      placeholder_sounds: false,
+      placeholder_particles: false,
+      breaking_note: 'sounds: true emits sound_definitions.json only without placeholder audio unless placeholder_sounds: true is explicit.',
+    },
     molang_presets: [
       'head_look', 'walk_legs', 'idle_breathe', 'wing_flap', 'tail_wag',
       'quadruped_walk', 'quadruped_run', 'fly_cycle', 'swim_cycle',

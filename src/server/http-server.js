@@ -188,6 +188,14 @@ export function createBedrockServer(opts = {}) {
         sendJSON(err.statusCode || 400, err.pluginError);
         return;
       }
+      if (err.renderError) {
+        sendJSON(err.statusCode || 400, err.renderError);
+        return;
+      }
+      if (err.code && err.fix) {
+        sendJSON(err.statusCode || 400, { error: err.code, message: err.message, fix: err.fix });
+        return;
+      }
       const status = err.statusCode || (
         /escape|traversal|dotfile|symlink|not permitted/i.test(err.message) ? 403
           : /ENOENT/i.test(err.code || err.message) ? 404

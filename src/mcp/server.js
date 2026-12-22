@@ -42,6 +42,7 @@ import {
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
+import { renderProjectWithBlender } from '../core/blender-render.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
 import { validateProject } from '../core/validator.js';
@@ -317,7 +318,11 @@ const TOOLS = [
         include_exports: { type: 'boolean' },
         include_turnaround: { type: 'boolean' },
         include_behavior_pack: { type: 'boolean', description: 'Also emit a matching Behavior Pack under behavior_pack/ (manifest, entities, loot table, spawn rules) and link spawn_egg.' },
-        include_assets: { type: 'boolean', description: 'Also emit sounds, particle assets, custom materials, texts/en_US.lang, spawn-egg item texture, and 64x64 pack_icon.png.' },
+        include_assets: { type: 'boolean', description: 'Also emit optional RP assets (custom materials, texts/en_US.lang, spawn-egg item texture, 64x64 pack_icon.png). Sounds and particles are request-only and produce no placeholders by default.' },
+        sounds: { description: 'Sound config: false (default), "definitions", [{ event, file }], or legacy true (redefined to definitions-only without audio files).' },
+        particles: { type: 'array', description: 'Requested particles: custom [{ file, texture?, alias? }] or spec [{ effect, texture?, ... }] (requires texture unless placeholder_particles: true).' },
+        placeholder_sounds: { type: 'boolean', description: 'Explicitly opt in to silent placeholder WAV generation (reported in placeholder_assets).' },
+        placeholder_particles: { type: 'boolean', description: 'Explicitly opt in to procedural placeholder particle sprite PNGs (reported in placeholder_assets).' },
         runtime_only: { type: 'boolean', description: 'Exclude source/*.bbmodel, exports/*, and previews/* so only runtime Bedrock files are emitted.' },
         mcaddon_path: { type: 'string', description: 'Optional jailed path to write a clean runtime-only .mcaddon ZIP archive.' },
         archetype: { type: 'string', description: 'Optional BP mob archetype: passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob.' },
@@ -359,7 +364,14 @@ const TOOLS = [
         view: { type: 'string', enum: ['iso', 'front', 'back', 'left', 'right', 'top', 'bottom'] },
         yaw: { type: 'number' },
         pitch: { type: 'number' },
-        mode: { type: 'string', enum: ['shaded', 'textured', 'normals', 'wireframe', 'uv_heatmap'] },
+        mode: { type: 'string', enum: ['shaded', 'textured', 'lit', 'normals', 'wireframe', 'uv_heatmap'] },
+        render_engine: { type: 'string', enum: ['software', 'blender'], description: 'Renderer tier: built-in fast software renderer (default) or optional external Blender beauty renderer.' },
+        ssaa: { type: 'number', enum: [1, 2, 4], description: 'Software renderer supersampling factor (default 1).' },
+        texture_filter: { type: 'string', enum: ['nearest', 'bilinear'], description: 'Software renderer texture filter (default bilinear for textured/lit, nearest for debug modes).' },
+        perspective_correct: { type: 'boolean', description: 'Use 1/z perspective-correct UV interpolation in textured/lit modes (default true).' },
+        blender_samples: { type: 'number', description: 'Blender Cycles samples (default 32).' },
+        transparent: { type: 'boolean', description: 'Blender transparent film background (default false).' },
+        blender_timeout: { type: 'number', description: 'Blender render timeout in ms (default 180000).' },
         wireframe: { type: 'boolean' },
         show_locators: { type: 'boolean' },
         locators_xray: { type: 'boolean' },
@@ -395,7 +407,10 @@ const TOOLS = [
         cell_width: { type: 'number' },
         cell_height: { type: 'number' },
         cols: { type: 'number' },
-        mode: { type: 'string', enum: ['shaded', 'textured', 'normals', 'wireframe', 'uv_heatmap'] },
+        mode: { type: 'string', enum: ['shaded', 'textured', 'lit', 'normals', 'wireframe', 'uv_heatmap'] },
+        ssaa: { type: 'number', enum: [1, 2, 4], description: 'Software renderer supersampling factor (default 1).' },
+        texture_filter: { type: 'string', enum: ['nearest', 'bilinear'], description: 'Software renderer texture filter (default bilinear for textured/lit).' },
+        perspective_correct: { type: 'boolean', description: 'Use 1/z perspective-correct UV interpolation (default true).' },
         entity_json_path: { type: 'string', description: 'Optional workspace path to a client_entity or attachable JSON to evaluate pre_animation.' },
         variable_placeholders: { type: 'string', description: 'Optional Blockbench variable_placeholders Molang script.' },
         env: { type: 'object' },
@@ -863,14 +878,24 @@ async function callTool(name, args, workspaceRoot) {
         ? readFileSync(resolveJailedPath(workspaceRoot, args.texture_path, { mustBeFile: true }))
         : null;
       resolveJailedPath(workspaceRoot, args.out_dir);
+      const metaOut = {};
+      const rpCfg = {};
+      if (args.sounds !== undefined) rpCfg.sounds = args.sounds;
+      if (args.particles !== undefined) rpCfg.particles = args.particles;
+      if (args.placeholder_sounds === true) rpCfg.placeholder_sounds = true;
+      if (args.placeholder_particles === true) rpCfg.placeholder_particles = true;
+      const hasRpOverrides = Object.keys(rpCfg).length > 0;
       const artifacts = buildBedrockPackArtifacts(project, {
         name: args.name || project.identifier,
         texturePng: texPng,
         runtimeOnly: Boolean(args.runtime_only),
+        workspaceRoot,
+        metaOut,
         includeExports: !args.runtime_only && args.include_exports !== false,
         includeTurnaround: !args.runtime_only && args.include_turnaround !== false,
         includeBehaviorPack: Boolean(args.include_behavior_pack || args.mcaddon_path || args.archetype || args.behavior || args.movement),
-        includeAssets: Boolean(args.include_assets || args.mcaddon_path),
+        includeAssets: Boolean(args.include_assets || args.mcaddon_path || hasRpOverrides),
+        rpAssets: hasRpOverrides ? rpCfg : undefined,
         archetype: args.archetype,
         movement: args.movement,
         behavior: args.behavior,
@@ -905,8 +930,8 @@ async function callTool(name, args, workspaceRoot) {
         writeJailed(workspaceRoot, args.mcaddon_path, mcBuf);
         mcaddon = { path: args.mcaddon_path, bytes: mcBuf.length };
       }
-      const validation = validateFullPack(artifacts);
-      return wrapResult({ out_dir: args.out_dir, mcaddon, validation, files: written });
+      const validation = validateFullPack(artifacts, { allowPlaceholderSounds: rpCfg.placeholder_sounds === true });
+      return wrapResult({ out_dir: args.out_dir, mcaddon, placeholder_assets: metaOut.placeholder_assets || [], validation, files: written });
     }
     case 'bedrock_render_png': {
       const project = loadModel(args, workspaceRoot);
@@ -966,27 +991,62 @@ async function callTool(name, args, workspaceRoot) {
       const renderProj = previewInfo.cubes.length > 0
         ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
         : project;
-      const rendered = renderProjectPNG(renderProj, {
-        view: args.view || 'iso',
-        yaw: args.yaw,
-        pitch: args.pitch,
-        mode: args.mode || (texture ? 'textured' : 'shaded'),
-        wireframe: Boolean(args.wireframe),
-        showLocators: Boolean(args.show_locators),
-        locatorsXray: Boolean(args.locators_xray),
-        showBounds: Boolean(args.show_bounds),
-        showPivots: Boolean(args.show_pivots),
-        pivotsXray: args.pivots_xray !== false,
-        seatPosition: args.seat_locator || args.seat_position || undefined,
-        seatMarkerXray: Boolean(args.seat_xray),
-        ...(args.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(args.treadmill_speed || 0) } : {}),
-        width: args.width ?? 512,
-        height: args.height ?? 512,
-        texture,
-        pose,
-      });
+      const renderEngine = String(args.render_engine || 'software').toLowerCase();
+      const rendered = renderEngine === 'blender'
+        ? await renderProjectWithBlender(renderProj, {
+            view: args.view || 'iso',
+            yaw: args.yaw,
+            pitch: args.pitch,
+            width: args.width ?? 512,
+            height: args.height ?? 512,
+            samples: args.blender_samples ?? 32,
+            transparent: Boolean(args.transparent),
+            timeoutMs: args.blender_timeout ?? 180_000,
+            texturePng: texture ? encodePNG(texture.width, texture.height, texture.rgba) : null,
+            pose,
+          })
+        : renderProjectPNG(renderProj, {
+            view: args.view || 'iso',
+            yaw: args.yaw,
+            pitch: args.pitch,
+            mode: args.mode || (texture ? 'textured' : 'shaded'),
+            ssaa: args.ssaa ?? 1,
+            texture_filter: args.texture_filter,
+            perspective_correct: args.perspective_correct,
+            wireframe: Boolean(args.wireframe),
+            showLocators: Boolean(args.show_locators),
+            locatorsXray: Boolean(args.locators_xray),
+            showBounds: Boolean(args.show_bounds),
+            showPivots: Boolean(args.show_pivots),
+            pivotsXray: args.pivots_xray !== false,
+            seatPosition: args.seat_locator || args.seat_position || undefined,
+            seatMarkerXray: Boolean(args.seat_xray),
+            ...(args.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(args.treadmill_speed || 0) } : {}),
+            width: args.width ?? 512,
+            height: args.height ?? 512,
+            texture,
+            pose,
+          });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, rendered.png);
-      return wrapResult({ saved: args.output_path || null, width: rendered.width, height: rendered.height, triangles: rendered.triangles, reference_triangles: rendered.reference_triangles, textured: Boolean(texture), bytes: rendered.png.length, ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}) }, args.return_image ? rendered.png : null);
+      return wrapResult({
+        saved: args.output_path || null,
+        width: rendered.width,
+        height: rendered.height,
+        triangles: rendered.triangles ?? null,
+        reference_triangles: rendered.reference_triangles ?? 0,
+        textured: Boolean(texture),
+        render_engine: rendered.render_engine,
+        engine: rendered.engine,
+        ...(rendered.mode ? { mode: rendered.mode } : {}),
+        ...(rendered.ssaa ? { ssaa: rendered.ssaa } : {}),
+        ...(rendered.texture_filter ? { texture_filter: rendered.texture_filter } : {}),
+        ...(rendered.perspective_correct !== undefined ? { perspective_correct: rendered.perspective_correct } : {}),
+        ...(rendered.blender_version ? { blender_version: rendered.blender_version } : {}),
+        ...(rendered.samples ? { samples: rendered.samples } : {}),
+        duration_ms: rendered.duration_ms,
+        bytes: rendered.png.length,
+        ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}),
+      }, args.return_image ? rendered.png : null);
     }
     case 'bedrock_render_sheet': {
       const project = loadModel(args, workspaceRoot);
@@ -1041,6 +1101,9 @@ async function callTool(name, args, workspaceRoot) {
         cols: args.cols,
         frames,
         mode: args.mode || (texture ? 'textured' : 'shaded'),
+        ssaa: args.ssaa ?? 1,
+        texture_filter: args.texture_filter,
+        perspective_correct: args.perspective_correct,
         wireframe: Boolean(args.wireframe),
         showLocators: Boolean(args.show_locators),
         locatorsXray: Boolean(args.locators_xray),
@@ -1052,7 +1115,22 @@ async function callTool(name, args, workspaceRoot) {
         texture,
       });
       if (args.output_path) writeJailed(workspaceRoot, args.output_path, sheet.png);
-      return wrapResult({ saved: args.output_path || null, width: sheet.width, height: sheet.height, cols: sheet.cols, rows: sheet.rows, frames: sheet.frames, bytes: sheet.png.length }, args.return_image ? sheet.png : null);
+      return wrapResult({
+        saved: args.output_path || null,
+        width: sheet.width,
+        height: sheet.height,
+        cols: sheet.cols,
+        rows: sheet.rows,
+        frames: sheet.frames,
+        render_engine: sheet.render_engine,
+        engine: sheet.engine,
+        mode: sheet.mode,
+        ssaa: sheet.ssaa,
+        texture_filter: sheet.texture_filter,
+        perspective_correct: sheet.perspective_correct,
+        duration_ms: sheet.duration_ms,
+        bytes: sheet.png.length,
+      }, args.return_image ? sheet.png : null);
     }
     case 'bedrock_molang_eval': {
       const check = validateMolang(args.expression);
@@ -1130,7 +1208,14 @@ export function startMcpStdioServer(workspaceRoot = process.cwd()) {
         id,
         result: {
           isError: true,
-          content: [{ type: 'text', text: err.pluginError ? JSON.stringify(err.pluginError) : String(err.message || err) }],
+          content: [{
+            type: 'text',
+            text: err.pluginError
+              ? JSON.stringify(err.pluginError)
+              : err.renderError
+                ? JSON.stringify(err.renderError)
+                : (err.code && err.fix ? JSON.stringify({ error: err.code, message: err.message, fix: err.fix }) : String(err.message || err)),
+          }],
         },
       });
     }

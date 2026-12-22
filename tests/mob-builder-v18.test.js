@@ -136,6 +136,9 @@ test('v1.8 P0: client entity, render controller, rich BP builder, spawn_rules, l
   assert.equal(wav.subarray(0, 4).toString('ascii'), 'RIFF');
   const snd = buildSoundAssets({ name: 'frost_drake', entityIdentifier: 'demo:frost_drake' });
   assert.ok(snd.files['sounds.json'] && snd.files['sounds/sound_definitions.json']);
+  assert.ok(!Object.keys(snd.files).some((k) => k.endsWith('.wav')), 'default buildSoundAssets emits definitions only without placeholder WAVs');
+  const sndPh = buildSoundAssets({ name: 'frost_drake', entityIdentifier: 'demo:frost_drake', placeholders: true });
+  assert.ok(Object.keys(sndPh.files).some((k) => k.endsWith('.wav')));
   const part = buildParticleAsset({ name: 'frost_drake', namespace: 'demo', effect: 'aura', color: '#64d8ff' });
   assert.equal(decodePNG(part.files['textures/particle/frost_drake_aura.png']).width, 16);
   const mats = buildCustomMaterials({ name: 'frost_drake' });
@@ -194,12 +197,22 @@ test('v1.8 P0: unified Mob Project, whole-pack validator, negative checks, and C
       displayName: 'Moss Wolf',
       template: 'quadruped',
       archetype: 'mount',
-      rpAssets: { sounds: true, particles: [{ effect: 'spores', color: '#80e070' }], materials: true, lang: true, icon: true, spawnEggTexture: true },
+      rpAssets: {
+        sounds: true,
+        placeholder_sounds: true,
+        placeholder_particles: true,
+        particles: [{ effect: 'spores', color: '#80e070' }],
+        materials: true,
+        lang: true,
+        icon: true,
+        spawnEggTexture: true,
+      },
       spawnRules: { biomes: ['forest'], weight: 10, herd: { min: 2, max: 4 } },
       lootTable: { drops: [{ item: 'minecraft:leather', min: 1, max: 2, looting: true }] },
       includeTestFunction: true,
     });
     const built = buildMobPack(mob, { runtimeOnly: true, buildMcaddon: true });
+    assert.deepEqual([...built.placeholder_assets].sort(), ['particles', 'sounds']);
     assert.equal(built.validation.valid, true, `unexpected errors: ${JSON.stringify(built.validation.issues)}`);
     assert.ok(built.mcaddon && built.mcaddon.length > 500);
     const mcEntries = Object.keys(readZipBuffer(built.mcaddon));

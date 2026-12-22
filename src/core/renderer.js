@@ -52,16 +52,119 @@ function drawLine(rgba, depth, width, height, x0, y0, z0, x1, y1, z1, color, zBi
   }
 }
 
+function sampleNearest(tex, u, v) {
+  const tx = clamp(Math.floor(u * tex.width), 0, tex.width - 1);
+  const ty = clamp(Math.floor(v * tex.height), 0, tex.height - 1);
+  const to = (ty * tex.width + tx) * 4;
+  return [tex.rgba[to], tex.rgba[to + 1], tex.rgba[to + 2], tex.rgba[to + 3]];
+}
+
+function sampleBilinear(tex, u, v) {
+  const fx = clamp(u * tex.width - 0.5, 0, tex.width - 1);
+  const fy = clamp(v * tex.height - 0.5, 0, tex.height - 1);
+  const x0 = Math.floor(fx);
+  const y0 = Math.floor(fy);
+  const x1 = Math.min(tex.width - 1, x0 + 1);
+  const y1 = Math.min(tex.height - 1, y0 + 1);
+  const tx = fx - x0;
+  const ty = fy - y0;
+  const i00 = (y0 * tex.width + x0) * 4;
+  const i10 = (y0 * tex.width + x1) * 4;
+  const i01 = (y1 * tex.width + x0) * 4;
+  const i11 = (y1 * tex.width + x1) * 4;
+  const out = [0, 0, 0, 0];
+  for (let c = 0; c < 4; c++) {
+    const top = tex.rgba[i00 + c] * (1 - tx) + tex.rgba[i10 + c] * tx;
+    const bot = tex.rgba[i01 + c] * (1 - tx) + tex.rgba[i11 + c] * tx;
+    out[c] = top * (1 - ty) + bot * ty;
+  }
+  return out;
+}
+
+function hasTranslucentPixels(tex) {
+  if (!tex?.rgba) return false;
+  for (let i = 3; i < tex.rgba.length; i += 4) {
+    if (tex.rgba[i] >= 16 && tex.rgba[i] < 255) return true;
+  }
+  return false;
+}
+
+function boxDownscaleRGBA(src, sw, sh, factor) {
+  const dw = Math.floor(sw / factor);
+  const dh = Math.floor(sh / factor);
+  const dst = new Uint8Array(dw * dh * 4);
+  const inv = 1 / (factor * factor);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      let r = 0, g = 0, b = 0, a = 0;
+      const sy0 = y * factor;
+      const sx0 = x * factor;
+      for (let ky = 0; ky < factor; ky++) {
+        const rowOff = (sy0 + ky) * sw * 4;
+        for (let kx = 0; kx < factor; kx++) {
+          const si = rowOff + (sx0 + kx) * 4;
+          r += src[si]; g += src[si + 1]; b += src[si + 2]; a += src[si + 3];
+        }
+      }
+      const di = (y * dw + x) * 4;
+      dst[di] = Math.round(r * inv);
+      dst[di + 1] = Math.round(g * inv);
+      dst[di + 2] = Math.round(b * inv);
+      dst[di + 3] = Math.round(a * inv);
+    }
+  }
+  return dst;
+}
+
+function downsampleDepthMin(srcDepth, sw, sh, factor) {
+  const dw = Math.floor(sw / factor);
+  const dh = Math.floor(sh / factor);
+  const dst = new Float32Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    for (let x = 0; x < dw; x++) {
+      let m = Infinity;
+      for (let ky = 0; ky < factor; ky++) {
+        const rowOff = (y * factor + ky) * sw;
+        for (let kx = 0; kx < factor; kx++) {
+          const v = srcDepth[rowOff + x * factor + kx];
+          if (v < m) m = v;
+        }
+      }
+      dst[y * dw + x] = m;
+    }
+  }
+  return dst;
+}
+
 /**
- * Render a Bedrock project headlessly to { width, height, rgba, png }.
+ * Render a Bedrock project headlessly to { width, height, rgba, png, render_engine, ... }.
+ *
+ * Legacy compatibility: pass `{ mode: 'textured', texture_filter: 'nearest', perspective_correct: true, ssaa: 1 }`
+ * (or `{ mode: 'shaded', ssaa: 1 }`) for byte-identical legacy output.
  */
 export function renderProjectPNG(project, opts = {}) {
-  const width = clamp(Math.floor(Number(opts.width ?? 512)), 32, 2048);
-  const height = clamp(Math.floor(Number(opts.height ?? 512)), 32, 2048);
+  const tStart = performance.now();
+  const outWidth = clamp(Math.floor(Number(opts.width ?? 512)), 32, 2048);
+  const outHeight = clamp(Math.floor(Number(opts.height ?? 512)), 32, 2048);
+  const rawSsaa = Math.floor(Number(opts.ssaa ?? 1));
+  const ssaa = rawSsaa === 4 ? 4 : rawSsaa === 2 ? 2 : 1;
+  const width = outWidth * ssaa;
+  const height = outHeight * ssaa;
+
   const preset = CAMERA_PRESETS[opts.view] || CAMERA_PRESETS.iso;
   const yaw = ((opts.yaw !== undefined ? Number(opts.yaw) : preset.yaw) * Math.PI) / 180;
   const pitch = (clamp(opts.pitch !== undefined ? Number(opts.pitch) : preset.pitch, -89.5, 89.5) * Math.PI) / 180;
-  const mode = opts.mode || 'shaded'; // 'shaded' | 'textured' | 'wireframe' | 'normals' | 'uv_heatmap'
+  const mode = opts.mode || 'shaded'; // 'shaded' | 'textured' | 'lit' | 'wireframe' | 'normals' | 'uv_heatmap'
+  const isTexturedMode = mode === 'textured' || mode === 'lit';
+  const reqFilter = opts.texture_filter ?? opts.textureFilter;
+  const textureFilter = isTexturedMode
+    ? (reqFilter === 'nearest' ? 'nearest' : 'bilinear')
+    : 'nearest';
+  const reqPersp = opts.perspective_correct ?? opts.perspectiveCorrect;
+  const perspectiveCorrect = isTexturedMode
+    ? (reqPersp === undefined ? true : Boolean(reqPersp))
+    : true;
+
   const showGrid = opts.grid !== false;
   const showWire = Boolean(opts.wireframe) || mode === 'wireframe';
   const showLocators = Boolean(opts.showLocators);
@@ -122,11 +225,12 @@ export function renderProjectPNG(project, opts = {}) {
   ];
   const cam = computeCameraBasis(eye, target);
   const fov = (40 * Math.PI) / 180;
-  const focal = (height * 0.5) / Math.tan(fov * 0.5);
+  const focalBase = (height * 0.5) / Math.tan(fov * 0.5);
+  const focalOut = (outHeight * 0.5) / Math.tan(fov * 0.5);
 
-  const rgba = new Uint8Array(width * height * 4);
-  const depth = new Float32Array(width * height);
-  depth.fill(Infinity);
+  const rgbaHi = new Uint8Array(width * height * 4);
+  const depthHi = new Float32Array(width * height);
+  depthHi.fill(Infinity);
 
   // Studio gradient background (Blockbench dark theme aesthetic)
   for (let y = 0; y < height; y++) {
@@ -136,23 +240,25 @@ export function renderProjectPNG(project, opts = {}) {
     const b = Math.round(42 + t * 20);
     for (let x = 0; x < width; x++) {
       const o = (y * width + x) * 4;
-      rgba[o] = r;
-      rgba[o + 1] = g;
-      rgba[o + 2] = b;
-      rgba[o + 3] = 255;
+      rgbaHi[o] = r;
+      rgbaHi[o + 1] = g;
+      rgbaHi[o + 2] = b;
+      rgbaHi[o + 3] = 255;
     }
   }
 
-  function projectPoint(p) {
-    const rel = v3Sub(p, cam.eye);
-    const cx = v3Dot(rel, cam.right);
-    const cy = v3Dot(rel, cam.up);
-    const cz = v3Dot(rel, cam.forward);
-    if (cz <= 0.1) return null;
-    const sx = width * 0.5 + (cx * focal) / cz;
-    const sy = height * 0.5 - (cy * focal) / cz;
-    return [sx, sy, cz];
+  function makeProjector(w, h, focal) {
+    return (p) => {
+      const rel = v3Sub(p, cam.eye);
+      const cx = v3Dot(rel, cam.right);
+      const cy = v3Dot(rel, cam.up);
+      const cz = v3Dot(rel, cam.forward);
+      if (cz <= 0.1) return null;
+      return [w * 0.5 + (cx * focal) / cz, h * 0.5 - (cy * focal) / cz, cz];
+    };
   }
+  const projectPointHi = makeProjector(width, height, focalBase);
+  const projectPoint = ssaa === 1 ? projectPointHi : makeProjector(outWidth, outHeight, focalOut);
 
   // Optional ground grid at Y = 0
   if (showGrid) {
@@ -165,125 +271,184 @@ export function renderProjectPNG(project, opts = {}) {
       const isAxis = i === 0;
       const colZ = isAxis ? [90, 145, 255, 190] : [70, 80, 96, 120];
       const colX = (shift === 0 && isAxis) ? [255, 95, 95, 190] : [70, 80, 96, 120];
-      const p1 = projectPoint([i, 0, -half]);
-      const p2 = projectPoint([i, 0, half]);
-      if (p1 && p2) drawLine(rgba, depth, width, height, p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], colZ);
+      const p1 = projectPointHi([i, 0, -half]);
+      const p2 = projectPointHi([i, 0, half]);
+      if (p1 && p2) drawLine(rgbaHi, depthHi, width, height, p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], colZ);
       const zPos = shift === 0 ? i : (-half + ((((i + half - shift) % span) + span) % span));
-      const p3 = projectPoint([-half, 0, zPos]);
-      const p4 = projectPoint([half, 0, zPos]);
-      if (p3 && p4) drawLine(rgba, depth, width, height, p3[0], p3[1], p3[2], p4[0], p4[1], p4[2], colX);
+      const p3 = projectPointHi([-half, 0, zPos]);
+      const p4 = projectPointHi([half, 0, zPos]);
+      if (p3 && p4) drawLine(rgbaHi, depthHi, width, height, p3[0], p3[1], p3[2], p4[0], p4[1], p4[2], colX);
     }
   }
 
   // Optional texture buffer
   let tex = opts.texture || null;
-  if (!tex && mode === 'textured') {
+  if (!tex && (mode === 'textured' || mode === 'lit')) {
     tex = generateTemplateTexture(project, { scale: 2, background: false });
   }
 
   const lightDir = v3Norm([0.45, 0.85, 0.6]);
+  const sampleTex = textureFilter === 'bilinear' ? sampleBilinear : sampleNearest;
+  const blendAlpha = mode === 'lit' && hasTranslucentPixels(tex);
+  const translucentQueue = blendAlpha ? [] : null;
 
-  const edgeQueue = showWire ? [] : null;
+  function computeLitRGB(baseR, baseG, baseB, n) {
+    const ndl = v3Dot(n, lightDir);
+    const diff = Math.max(0, ndl) * 0.72 + Math.max(0, -ndl) * 0.16;
+    const hemi = n[1] * 0.5 + 0.5;
+    const ar = 0.28 * (1 - hemi) + 0.58 * hemi;
+    const ag = 0.24 * (1 - hemi) + 0.66 * hemi;
+    const ab = 0.22 * (1 - hemi) + 0.80 * hemi;
+    return [
+      baseR * (ar + diff * 0.78),
+      baseG * (ag + diff * 0.76),
+      baseB * (ab + diff * 0.70),
+    ];
+  }
 
-  for (let ti = 0; ti < tris.length; ti++) {
-    const tri = tris[ti];
-    const p0 = projectPoint(tri.positions[0]);
-    const p1 = projectPoint(tri.positions[1]);
-    const p2 = projectPoint(tri.positions[2]);
-    if (!p0 || !p1 || !p2) continue;
+  function rasterizeTri(tri, pass) {
+    const p0 = projectPointHi(tri.positions[0]);
+    const p1 = projectPointHi(tri.positions[1]);
+    const p2 = projectPointHi(tri.positions[2]);
+    if (!p0 || !p1 || !p2) return;
 
-    // Signed screen-space area (skip degenerate)
     const area = (p1[0] - p0[0]) * (p2[1] - p0[1]) - (p2[0] - p0[0]) * (p1[1] - p0[1]);
-    if (Math.abs(area) < 1e-4) continue;
+    if (Math.abs(area) < 1e-4) return;
+    if (mode === 'wireframe') return;
 
-    if (mode !== 'wireframe') {
-      const minPx = Math.max(0, Math.floor(Math.min(p0[0], p1[0], p2[0])));
-      const maxPx = Math.min(width - 1, Math.ceil(Math.max(p0[0], p1[0], p2[0])));
-      const minPy = Math.max(0, Math.floor(Math.min(p0[1], p1[1], p2[1])));
-      const maxPy = Math.min(height - 1, Math.ceil(Math.max(p0[1], p1[1], p2[1])));
+    const minPx = Math.max(0, Math.floor(Math.min(p0[0], p1[0], p2[0])));
+    const maxPx = Math.min(width - 1, Math.ceil(Math.max(p0[0], p1[0], p2[0])));
+    const minPy = Math.max(0, Math.floor(Math.min(p0[1], p1[1], p2[1])));
+    const maxPy = Math.min(height - 1, Math.ceil(Math.max(p0[1], p1[1], p2[1])));
 
-      const ndotl = Math.abs(v3Dot(tri.normal, lightDir));
-      const shade = 0.42 + 0.58 * ndotl;
-      const baseColor = tri.color || FACE_COLORS[tri.face] || [190, 200, 215, 255];
+    const ndotl = Math.abs(v3Dot(tri.normal, lightDir));
+    const shade = 0.42 + 0.58 * ndotl;
+    const baseColor = tri.color || FACE_COLORS[tri.face] || [190, 200, 215, 255];
 
-      const invZ0 = 1 / p0[2];
-      const invZ1 = 1 / p1[2];
-      const invZ2 = 1 / p2[2];
+    const invZ0 = 1 / p0[2];
+    const invZ1 = 1 / p1[2];
+    const invZ2 = 1 / p2[2];
+    const cu = (tri.uvs[0][0] + tri.uvs[1][0] + tri.uvs[2][0]) / 3;
+    const cv = (tri.uvs[0][1] + tri.uvs[1][1] + tri.uvs[2][1]) / 3;
+    let sawTranslucent = false;
 
-      for (let y = minPy; y <= maxPy; y++) {
-        for (let x = minPx; x <= maxPx; x++) {
-          const px = x + 0.5;
-          const py = y + 0.5;
-          const w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) / area;
-          const w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) / area;
-          const w2 = 1 - w0 - w1;
-          if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
+    for (let y = minPy; y <= maxPy; y++) {
+      for (let x = minPx; x <= maxPx; x++) {
+        const px = x + 0.5;
+        const py = y + 0.5;
+        const w0 = ((p1[0] - px) * (p2[1] - py) - (p2[0] - px) * (p1[1] - py)) / area;
+        const w1 = ((p2[0] - px) * (p0[1] - py) - (p0[0] - px) * (p2[1] - py)) / area;
+        const w2 = 1 - w0 - w1;
+        if (w0 < -1e-4 || w1 < -1e-4 || w2 < -1e-4) continue;
 
-          const invZ = w0 * invZ0 + w1 * invZ1 + w2 * invZ2;
-          const z = 1 / invZ;
-          const idx = y * width + x;
-          if (z >= depth[idx]) continue;
+        const invZ = w0 * invZ0 + w1 * invZ1 + w2 * invZ2;
+        const z = 1 / invZ;
+        const idx = y * width + x;
+        if (z >= depthHi[idx]) continue;
 
-          let r, g, b, a = 255;
-          if (mode === 'uv_heatmap' && !tri.forceSolid) {
-            const fKey = `${tri.cube}.${tri.face}`;
-            const hc = uvIssues.overlappingFaces.has(fKey)
-              ? [255, 42, 42]
-              : (uvIssues.mirroredFaces.has(fKey) ? [255, 165, 30] : [98, 110, 128]);
-            r = Math.round(hc[0] * shade);
-            g = Math.round(hc[1] * shade);
-            b = Math.round(hc[2] * shade);
-          } else if (mode === 'normals') {
-            r = Math.round((tri.normal[0] * 0.5 + 0.5) * 255);
-            g = Math.round((tri.normal[1] * 0.5 + 0.5) * 255);
-            b = Math.round((tri.normal[2] * 0.5 + 0.5) * 255);
-          } else if (tex && !tri.forceSolid) {
-            let u = (w0 * tri.uvs[0][0] * invZ0 + w1 * tri.uvs[1][0] * invZ1 + w2 * tri.uvs[2][0] * invZ2) * z;
-            let v = (w0 * tri.uvs[0][1] * invZ0 + w1 * tri.uvs[1][1] * invZ1 + w2 * tri.uvs[2][1] * invZ2) * z;
-            // Bias slightly toward face UV center to prevent neighbor pixel bleed on mirrored faces
-            const cu = (tri.uvs[0][0] + tri.uvs[1][0] + tri.uvs[2][0]) / 3;
-            const cv = (tri.uvs[0][1] + tri.uvs[1][1] + tri.uvs[2][1]) / 3;
-            u += (cu - u) * 1e-4;
-            v += (cv - v) * 1e-4;
-            const tx = clamp(Math.floor(u * tex.width), 0, tex.width - 1);
-            const ty = clamp(Math.floor(v * tex.height), 0, tex.height - 1);
-            const to = (ty * tex.width + tx) * 4;
-            a = tex.rgba[to + 3];
-            if (a < 16) continue;
-            r = Math.round(tex.rgba[to] * shade);
-            g = Math.round(tex.rgba[to + 1] * shade);
-            b = Math.round(tex.rgba[to + 2] * shade);
+        let r, g, b, a = 255;
+        if (mode === 'uv_heatmap' && !tri.forceSolid) {
+          const fKey = `${tri.cube}.${tri.face}`;
+          const hc = uvIssues.overlappingFaces.has(fKey)
+            ? [255, 42, 42]
+            : (uvIssues.mirroredFaces.has(fKey) ? [255, 165, 30] : [98, 110, 128]);
+          r = Math.round(hc[0] * shade);
+          g = Math.round(hc[1] * shade);
+          b = Math.round(hc[2] * shade);
+        } else if (mode === 'normals') {
+          r = Math.round((tri.normal[0] * 0.5 + 0.5) * 255);
+          g = Math.round((tri.normal[1] * 0.5 + 0.5) * 255);
+          b = Math.round((tri.normal[2] * 0.5 + 0.5) * 255);
+        } else if (tex && !tri.forceSolid) {
+          let u, v;
+          if (perspectiveCorrect) {
+            u = (w0 * tri.uvs[0][0] * invZ0 + w1 * tri.uvs[1][0] * invZ1 + w2 * tri.uvs[2][0] * invZ2) * z;
+            v = (w0 * tri.uvs[0][1] * invZ0 + w1 * tri.uvs[1][1] * invZ1 + w2 * tri.uvs[2][1] * invZ2) * z;
           } else {
-            r = Math.round(baseColor[0] * shade);
-            g = Math.round(baseColor[1] * shade);
-            b = Math.round(baseColor[2] * shade);
+            u = w0 * tri.uvs[0][0] + w1 * tri.uvs[1][0] + w2 * tri.uvs[2][0];
+            v = w0 * tri.uvs[0][1] + w1 * tri.uvs[1][1] + w2 * tri.uvs[2][1];
           }
+          // Bias slightly toward face UV center to prevent neighbor pixel bleed on mirrored faces
+          u += (cu - u) * 1e-4;
+          v += (cv - v) * 1e-4;
+          const samp = sampleTex(tex, u, v);
+          a = samp[3];
+          if (a < 16) continue;
+          if (pass === 'opaque' && blendAlpha && a < 255) {
+            sawTranslucent = true;
+            continue;
+          }
+          if (pass === 'translucent' && a >= 255) continue;
+          if (mode === 'lit') {
+            [r, g, b] = computeLitRGB(samp[0], samp[1], samp[2], tri.normal);
+            r = Math.round(r); g = Math.round(g); b = Math.round(b);
+          } else {
+            r = Math.round(samp[0] * shade);
+            g = Math.round(samp[1] * shade);
+            b = Math.round(samp[2] * shade);
+          }
+        } else if (mode === 'lit') {
+          [r, g, b] = computeLitRGB(baseColor[0], baseColor[1], baseColor[2], tri.normal);
+          r = Math.round(r); g = Math.round(g); b = Math.round(b);
+        } else {
+          r = Math.round(baseColor[0] * shade);
+          g = Math.round(baseColor[1] * shade);
+          b = Math.round(baseColor[2] * shade);
+        }
 
-          depth[idx] = z;
-          const o = idx * 4;
-          rgba[o] = clamp(r, 0, 255);
-          rgba[o + 1] = clamp(g, 0, 255);
-          rgba[o + 2] = clamp(b, 0, 255);
-          rgba[o + 3] = 255;
+        const o = idx * 4;
+        if (pass === 'translucent') {
+          const sa = a / 255;
+          rgbaHi[o] = clamp(Math.round(rgbaHi[o] * (1 - sa) + r * sa), 0, 255);
+          rgbaHi[o + 1] = clamp(Math.round(rgbaHi[o + 1] * (1 - sa) + g * sa), 0, 255);
+          rgbaHi[o + 2] = clamp(Math.round(rgbaHi[o + 2] * (1 - sa) + b * sa), 0, 255);
+          rgbaHi[o + 3] = 255;
+        } else {
+          depthHi[idx] = z;
+          rgbaHi[o] = clamp(r, 0, 255);
+          rgbaHi[o + 1] = clamp(g, 0, 255);
+          rgbaHi[o + 2] = clamp(b, 0, 255);
+          rgbaHi[o + 3] = 255;
         }
       }
     }
 
-    if (edgeQueue) {
-      if ((ti & 1) === 0) {
-        edgeQueue.push([p0, p1], [p1, p2]);
-        if (mode === 'wireframe') edgeQueue.push([p2, p0]);
-      } else {
-        edgeQueue.push([p1, p2], [p2, p0]);
-      }
+    if (pass === 'opaque' && sawTranslucent) {
+      translucentQueue.push({ tri, avgZ: (p0[2] + p1[2] + p2[2]) / 3 });
     }
   }
 
-  if (edgeQueue) {
+  for (let ti = 0; ti < tris.length; ti++) {
+    rasterizeTri(tris[ti], 'opaque');
+  }
+  if (translucentQueue && translucentQueue.length > 0) {
+    translucentQueue.sort((a, b) => b.avgZ - a.avgZ); // back-to-front painter's order
+    for (const item of translucentQueue) rasterizeTri(item.tri, 'translucent');
+  }
+
+  // Downscale supersampled color + depth so wireframe & debug overlays draw crisp 1px at final resolution
+  const rgba = ssaa === 1 ? rgbaHi : boxDownscaleRGBA(rgbaHi, width, height, ssaa);
+  const depth = ssaa === 1 ? depthHi : downsampleDepthMin(depthHi, width, height, ssaa);
+
+  if (showWire) {
     const wireCol = mode === 'wireframe' ? [120, 215, 255, 255] : [18, 22, 28, 215];
     const bias = mode === 'wireframe' ? Infinity : 0.35;
-    for (const [a, b] of edgeQueue) {
-      drawLine(rgba, depth, width, height, a[0], a[1], a[2], b[0], b[1], b[2], wireCol, bias);
+    for (let ti = 0; ti < tris.length; ti++) {
+      const tri = tris[ti];
+      const p0 = projectPoint(tri.positions[0]);
+      const p1 = projectPoint(tri.positions[1]);
+      const p2 = projectPoint(tri.positions[2]);
+      if (!p0 || !p1 || !p2) continue;
+      if ((ti & 1) === 0) {
+        drawLine(rgba, depth, outWidth, outHeight, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], wireCol, bias);
+        drawLine(rgba, depth, outWidth, outHeight, p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], wireCol, bias);
+        if (mode === 'wireframe') {
+          drawLine(rgba, depth, outWidth, outHeight, p2[0], p2[1], p2[2], p0[0], p0[1], p0[2], wireCol, bias);
+        }
+      } else {
+        drawLine(rgba, depth, outWidth, outHeight, p1[0], p1[1], p1[2], p2[0], p2[1], p2[2], wireCol, bias);
+        drawLine(rgba, depth, outWidth, outHeight, p2[0], p2[1], p2[2], p0[0], p0[1], p0[2], wireCol, bias);
+      }
     }
   }
 
@@ -299,7 +464,7 @@ export function renderProjectPNG(project, opts = {}) {
       for (const delta of [[arm, 0, 0], [0, arm, 0], [0, 0, arm]]) {
         const pa = projectPoint([wp[0] - delta[0], wp[1] - delta[1], wp[2] - delta[2]]);
         const pb = projectPoint([wp[0] + delta[0], wp[1] + delta[1], wp[2] + delta[2]]);
-        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], locCol, locBias);
+        if (pa && pb) drawLine(rgba, depth, outWidth, outHeight, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], locCol, locBias);
       }
     }
   }
@@ -331,7 +496,7 @@ export function renderProjectPNG(project, opts = {}) {
       for (const delta of [[arm, 0, 0], [0, arm, 0], [0, 0, arm]]) {
         const pa = projectPoint([wp[0] - delta[0], wp[1] - delta[1], wp[2] - delta[2]]);
         const pb = projectPoint([wp[0] + delta[0], wp[1] + delta[1], wp[2] + delta[2]]);
-        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], seatCol, seatBias);
+        if (pa && pb) drawLine(rgba, depth, outWidth, outHeight, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], seatCol, seatBias);
       }
     }
   }
@@ -351,7 +516,7 @@ export function renderProjectPNG(project, opts = {}) {
       for (const [i, j] of edges) {
         const pa = projectPoint(c[i]);
         const pb = projectPoint(c[j]);
-        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], col, bias);
+        if (pa && pb) drawLine(rgba, depth, outWidth, outHeight, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], col, bias);
       }
     };
     const vb = calculateVisibleBox(project, true);
@@ -381,7 +546,7 @@ export function renderProjectPNG(project, opts = {}) {
       if (b.parent && worldPivots.has(String(b.parent).toLowerCase())) {
         const pa = projectPoint(worldPivots.get(String(b.parent).toLowerCase()));
         const pb = projectPoint(worldPivots.get(b.name.toLowerCase()));
-        if (pa && pb) drawLine(rgba, depth, width, height, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], [220, 232, 255, 190], pivBias);
+        if (pa && pb) drawLine(rgba, depth, outWidth, outHeight, pa[0], pa[1], pa[2], pb[0], pb[1], pb[2], [220, 232, 255, 190], pivBias);
       }
     }
     const arm = 2.6;
@@ -395,18 +560,25 @@ export function renderProjectPNG(project, opts = {}) {
       if (!p0) continue;
       for (const [d, col] of axes) {
         const p1 = projectPoint([wp[0] + d[0], wp[1] + d[1], wp[2] + d[2]]);
-        if (p1) drawLine(rgba, depth, width, height, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], col, pivBias);
+        if (p1) drawLine(rgba, depth, outWidth, outHeight, p0[0], p0[1], p0[2], p1[0], p1[1], p1[2], col, pivBias);
       }
     }
   }
 
   return {
-    width,
-    height,
+    width: outWidth,
+    height: outHeight,
     rgba,
     triangles: mainTriCount,
     reference_triangles: tris.length - mainTriCount,
-    png: encodePNG(width, height, rgba),
+    render_engine: 'software',
+    engine: 'node',
+    mode,
+    ssaa,
+    texture_filter: textureFilter,
+    perspective_correct: perspectiveCorrect,
+    duration_ms: Math.round((performance.now() - tStart) * 100) / 100,
+    png: encodePNG(outWidth, outHeight, rgba),
   };
 }
 
@@ -414,6 +586,7 @@ export function renderProjectPNG(project, opts = {}) {
  * Render a multi-cell contact sheet PNG (either multi-angle turnaround views OR animation frame strip).
  */
 export function renderContactSheetPNG(project, opts = {}) {
+  const tStart = performance.now();
   const cellW = clamp(Math.floor(Number(opts.cellWidth ?? 256)), 64, 1024);
   const cellH = clamp(Math.floor(Number(opts.cellHeight ?? 256)), 64, 1024);
   const frames = Array.isArray(opts.frames) && opts.frames.length > 0
@@ -439,6 +612,7 @@ export function renderContactSheetPNG(project, opts = {}) {
   }
 
   let totalTris = 0;
+  let lastMeta = null;
   for (let fi = 0; fi < frames.length; fi++) {
     const f = frames[fi];
     const col = fi % cols;
@@ -450,6 +624,7 @@ export function renderContactSheetPNG(project, opts = {}) {
       height: cellH,
     });
     totalTris = rendered.triangles;
+    lastMeta = rendered;
     const dstX = col * cellW;
     const dstY = row * cellH;
     for (let y = 0; y < cellH; y++) {
@@ -474,5 +649,21 @@ export function renderContactSheetPNG(project, opts = {}) {
     }
   }
 
-  return { width: outW, height: outH, cols, rows, frames: frames.length, triangles: totalTris, rgba: sheet, png: encodePNG(outW, outH, sheet) };
+  return {
+    width: outW,
+    height: outH,
+    cols,
+    rows,
+    frames: frames.length,
+    triangles: totalTris,
+    render_engine: 'software',
+    engine: 'node',
+    mode: lastMeta?.mode || opts.mode || 'shaded',
+    ssaa: lastMeta?.ssaa || 1,
+    texture_filter: lastMeta?.texture_filter || 'nearest',
+    perspective_correct: lastMeta?.perspective_correct ?? true,
+    duration_ms: Math.round((performance.now() - tStart) * 100) / 100,
+    rgba: sheet,
+    png: encodePNG(outW, outH, sheet),
+  };
 }

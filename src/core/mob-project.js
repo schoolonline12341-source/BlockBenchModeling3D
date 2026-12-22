@@ -76,7 +76,7 @@ export function createMobProject(config = {}) {
     behavior,
     spawnRules: config.spawnRules || null,
     lootTable: config.lootTable || null,
-    rpAssets: config.rpAssets || { sounds: true, particles: [], materials: true, lang: true, icon: true, spawnEggTexture: true },
+    rpAssets: config.rpAssets || { sounds: false, particles: [], placeholder_sounds: false, placeholder_particles: false, materials: true, lang: true, icon: true, spawnEggTexture: true },
     includeTestFunction: Boolean(config.includeTestFunction),
     health: config.health,
     movementSpeed: config.movementSpeed,
@@ -91,14 +91,24 @@ export function createMobProject(config = {}) {
  */
 export function buildMobPack(mobProject, opts = {}) {
   const runtimeOnly = Boolean(opts.runtimeOnly);
+  const metaOut = {};
+  const rpCfg = mobProject.rpAssets === false
+    ? false
+    : {
+      ...(mobProject.rpAssets || {}),
+      ...(opts.placeholder_sounds === true ? { placeholder_sounds: true } : {}),
+      ...(opts.placeholder_particles === true ? { placeholder_particles: true } : {}),
+    };
   const artifacts = buildBedrockPackArtifacts(mobProject.project, {
     name: mobProject.name,
     displayName: mobProject.displayName,
     entityIdentifier: mobProject.entityIdentifier,
     texturePng: opts.texturePng ?? mobProject.texturePng,
     includeBehaviorPack: true,
-    includeAssets: mobProject.rpAssets !== false,
-    rpAssets: mobProject.rpAssets || {},
+    includeAssets: rpCfg !== false,
+    rpAssets: rpCfg || {},
+    workspaceRoot: opts.workspaceRoot,
+    metaOut,
     clientEntity: mobProject.clientEntity,
     renderController: mobProject.renderController,
     archetype: mobProject.archetype,
@@ -116,7 +126,12 @@ export function buildMobPack(mobProject, opts = {}) {
     includeTurnaround: !runtimeOnly && opts.includeTurnaround !== false,
   });
 
-  const validation = validateFullPack(artifacts, { targetVersion: opts.targetVersion || '1.21.0' });
+  const placeholderAssets = Array.isArray(metaOut.placeholder_assets) ? metaOut.placeholder_assets : [];
+  const allowPlaceholderSounds = Boolean(rpCfg && (rpCfg.placeholder_sounds === true || rpCfg.placeholderWav === true));
+  const validation = validateFullPack(artifacts, {
+    targetVersion: opts.targetVersion || '1.21.0',
+    allowPlaceholderSounds,
+  });
   let mcaddon = null;
   if (opts.buildMcaddon) {
     const rpFiles = {};
@@ -127,7 +142,7 @@ export function buildMobPack(mobProject, opts = {}) {
     }
     mcaddon = buildMcaddonBuffer({ name: mobProject.name, rpFiles, bpFiles });
   }
-  return { artifacts, validation, mcaddon };
+  return { artifacts, validation, mcaddon, placeholder_assets: placeholderAssets };
 }
 
 /**

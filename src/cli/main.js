@@ -49,6 +49,7 @@ import { indexResourcePack } from '../core/rp-index.js';
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
+import { detectBlender, renderProjectWithBlender } from '../core/blender-render.js';
 import { getRustBinaryPath, isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
 import { validateProject } from '../core/validator.js';
@@ -144,13 +145,13 @@ Usage:
   bedrock-bb animate-edit [--in anim.json|model.bbmodel] [--ops-file ops.json] [--op '<json>'] -o out.animation.json|out.bbmodel
   bedrock-bb animate <anim.json|model.bbmodel> [--name NAME | --anim-stack a:1,b:0.5] [--time SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}']
   bedrock-bb convert <file.json|.bbmodel> --to <bedrock|bedrock_old|voxel_shape|bbmodel|animation|animation_controller|obj|stl|gltf> [--geometry NAME | --geo-index N] [--texture tex.png] [--pack-uv] [--ascii] [-o out]
-  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--with-assets] [--runtime-only] [--mcaddon out.mcaddon] [--with-test-fn] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--mob-config config.json] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
+  bedrock-bb export-pack <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--texture tex.png] [--with-bp] [--with-assets] [--allow-placeholder-sounds] [--allow-placeholder-particles] [--runtime-only] [--mcaddon out.mcaddon] [--with-test-fn] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--mob-config config.json] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--no-exports] [--no-turnaround] [--show-locators]
   bedrock-bb export-bp <file.json|.bbmodel> --out-dir <dir> [--name NAME] [--archetype passive|neutral|hostile|mount|boss|flying_mob|aquatic_mob] [--movement walk|fly|swim|climb|jump|amphibious|hover] [--entity-id ns:name] [--health N] [--speed N] [--egg-base #RRGGBB] [--egg-overlay #RRGGBB] [--with-test-fn]
-  bedrock-bb validate-pack <dir> [--target-version 1.21.0]
+  bedrock-bb validate-pack <dir> [--target-version 1.21.0] [--allow-placeholder-sounds]
   bedrock-bb create-creature <quadruped|dragon|bird|fish|serpent|spider|small_biped> [--identifier NAME] [--params JSON] [--texture-preset NAME] [--texture-out tex.png] -o out.geo.json|.bbmodel
-  bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only]
-  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--time SEC]
-  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|normals|wireframe|uv_heatmap] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
+  bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only] [--allow-placeholder-sounds] [--allow-placeholder-particles]
+  bedrock-bb render <file.json> -o preview.png [--texture tex.png] [--view iso|front|back|left|right|top|bottom] [--yaw DEG] [--pitch DEG] [--mode shaded|textured|lit|normals|wireframe|uv_heatmap] [--render-engine software|blender] [--ssaa 1|2|4] [--texture-filter nearest|bilinear] [--no-perspective-correct] [--blender-samples 32] [--transparent] [--blender-timeout 180000] [--size WxH] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--no-grid] [--anim anim.json --anim-name NAME | --anim-stack a:1,b:0.5] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--time SEC]
+  bedrock-bb render-sheet <file.json> -o sheet.png [--texture tex.png] [--views iso,front,right,back] [--anim anim.json --anim-name NAME --frames 6 --duration SEC] [--entity-json entity.json] [--life-sim '{}'] [--env '{}'] [--rp-root dir] [--texture-slot slot] [--seat-marker x,y,z|locatorName] [--reference-geo ref.geo.json] [--reference-offset x,y,z] [--reference-tint #RRGGBB] [--treadmill-speed N] [--cell WxH] [--cols N] [--mode shaded|textured|lit|normals|wireframe|uv_heatmap] [--ssaa 1|2|4] [--texture-filter nearest|bilinear] [--no-perspective-correct] [--wireframe] [--show-locators] [--show-bounds] [--show-pivots] [--no-grid]
   bedrock-bb molang "<expr>" [--env '{"anim_time":0.5}']
   bedrock-bb diff <a.json> <b.json>
   bedrock-bb plugins
@@ -197,6 +198,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
   }
 
   if (cmd === 'engine') {
+    const blender = detectBlender();
     process.stdout.write(JSON.stringify({
       name: 'bedrock-bb',
       version: '1.9.0',
@@ -205,6 +207,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
       rust_binary: getRustBinaryPath(),
+      ...blender,
     }, null, 2) + '\n');
     return 0;
   }
@@ -509,8 +512,11 @@ export async function runCLI(argv = process.argv.slice(2)) {
 
   if (cmd === 'validate-pack') {
     const dir = positionals[1];
-    if (!dir) throw new Error('Usage: bedrock-bb validate-pack <dir> [--target-version 1.21.0]');
-    const report = validateFullPack(resolve(dir), { targetVersion: flags['target-version'] || '1.21.0' });
+    if (!dir) throw new Error('Usage: bedrock-bb validate-pack <dir> [--target-version 1.21.0] [--allow-placeholder-sounds]');
+    const report = validateFullPack(resolve(dir), {
+      targetVersion: flags['target-version'] || '1.21.0',
+      allowPlaceholderSounds: Boolean(flags['allow-placeholder-sounds']),
+    });
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
     return report.valid ? 0 : 1;
   }
@@ -540,12 +546,15 @@ export async function runCLI(argv = process.argv.slice(2)) {
 
   if (cmd === 'mob-build') {
     const cfgPath = positionals[1];
-    if (!cfgPath) throw new Error('Usage: bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only]');
+    if (!cfgPath) throw new Error('Usage: bedrock-bb mob-build <config.json> [--out-dir <dir>] [--mcaddon out.mcaddon] [--runtime-only] [--allow-placeholder-sounds] [--allow-placeholder-particles]');
     const cfg = readJsonFile(cfgPath);
     const mob = createMobProject(cfg);
     const built = buildMobPack(mob, {
       runtimeOnly: Boolean(flags['runtime-only']),
       buildMcaddon: Boolean(flags.mcaddon),
+      workspaceRoot: process.cwd(),
+      placeholder_sounds: Boolean(flags['allow-placeholder-sounds']),
+      placeholder_particles: Boolean(flags['allow-placeholder-particles']),
     });
     const written = flags['out-dir'] ? savePackArtifacts(built.artifacts, resolve(flags['out-dir'])) : [];
     if (flags.mcaddon && built.mcaddon) {
@@ -556,6 +565,7 @@ export async function runCLI(argv = process.argv.slice(2)) {
       entity_identifier: mob.entityIdentifier,
       out_dir: flags['out-dir'] || null,
       mcaddon: flags.mcaddon ? { path: flags.mcaddon, bytes: built.mcaddon?.length || 0 } : null,
+      placeholder_assets: built.placeholder_assets,
       validation: built.validation,
       files: written,
     }, null, 2) + '\n');
@@ -571,18 +581,28 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const mobCfg = flags['mob-config'] ? readJsonFile(flags['mob-config']) : {};
     const effectiveMovement = flags.movement ?? mobCfg.behavior?.movement ?? mobCfg.movement;
     const runtimeOnly = Boolean(flags['runtime-only']);
+    const metaOut = {};
+    const allowPlaceholderSounds = Boolean(flags['allow-placeholder-sounds'] || mobCfg.rpAssets?.placeholder_sounds);
+    const allowPlaceholderParticles = Boolean(flags['allow-placeholder-particles'] || mobCfg.rpAssets?.placeholder_particles);
+    const mergedRpAssets = {
+      ...(typeof mobCfg.rpAssets === 'object' && mobCfg.rpAssets ? mobCfg.rpAssets : {}),
+      ...(allowPlaceholderSounds ? { placeholder_sounds: true } : {}),
+      ...(allowPlaceholderParticles ? { placeholder_particles: true } : {}),
+    };
     const artifacts = buildBedrockPackArtifacts(project, {
       name: flags.name || mobCfg.name || project.identifier,
       displayName: mobCfg.displayName,
       texturePng: texPng,
       runtimeOnly,
+      workspaceRoot: process.cwd(),
+      metaOut,
       includeExports: !runtimeOnly && !flags['no-exports'],
       includeTurnaround: !runtimeOnly && !flags['no-turnaround'],
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
       includeBehaviorPack: Boolean(flags['with-bp'] || flags.mcaddon || flags.archetype || flags.movement || mobCfg.behavior || mobCfg.movement),
       includeAssets: Boolean(flags['with-assets'] || flags.mcaddon || mobCfg.rpAssets),
-      rpAssets: mobCfg.rpAssets,
+      rpAssets: mergedRpAssets,
       clientEntity: mobCfg.clientEntity,
       renderController: mobCfg.renderController,
       archetype: flags.archetype || mobCfg.archetype,
@@ -610,8 +630,8 @@ export async function runCLI(argv = process.argv.slice(2)) {
       writeFileEnsureDir(resolve(flags.mcaddon), mcBuf);
       mcaddonInfo = { path: flags.mcaddon, bytes: mcBuf.length };
     }
-    const validation = validateFullPack(artifacts);
-    process.stdout.write(JSON.stringify({ out_dir: outDir || null, mcaddon: mcaddonInfo, validation, files: written }, null, 2) + '\n');
+    const validation = validateFullPack(artifacts, { allowPlaceholderSounds });
+    process.stdout.write(JSON.stringify({ out_dir: outDir || null, mcaddon: mcaddonInfo, placeholder_assets: metaOut.placeholder_assets || [], validation, files: written }, null, 2) + '\n');
     return 0;
   }
 
@@ -826,35 +846,61 @@ export async function runCLI(argv = process.argv.slice(2)) {
     const renderProj = previewInfo.cubes.length > 0
       ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
       : project;
-    const rendered = renderProjectPNG(renderProj, {
-      width,
-      height,
-      view: flags.view || 'iso',
-      yaw: flags.yaw !== undefined ? Number(flags.yaw) : undefined,
-      pitch: flags.pitch !== undefined ? Number(flags.pitch) : undefined,
-      mode: flags.mode || (texture ? 'textured' : 'shaded'),
-      wireframe: Boolean(flags.wireframe),
-      showLocators: Boolean(flags['show-locators']),
-      locatorsXray: Boolean(flags['locators-xray']),
-      showBounds: Boolean(flags['show-bounds']),
-      showPivots: Boolean(flags['show-pivots']),
-      pivotsXray: flags['pivots-xray'] !== false,
-      grid: !flags['no-grid'],
-      seatPosition: parseSeatFlag(flags['seat-marker']),
-      seatMarkerXray: Boolean(flags['seat-xray']),
-      reference: loadRefOption(),
-      treadmillOffset: treadmillSpeed ? atTime * treadmillSpeed : 0,
-      texture,
-      pose,
-    });
+    const renderEngine = String(flags['render-engine'] || 'software').toLowerCase();
+    const rendered = renderEngine === 'blender'
+      ? await renderProjectWithBlender(renderProj, {
+          width,
+          height,
+          view: flags.view || 'iso',
+          yaw: flags.yaw !== undefined ? Number(flags.yaw) : undefined,
+          pitch: flags.pitch !== undefined ? Number(flags.pitch) : undefined,
+          samples: flags['blender-samples'] !== undefined ? Number(flags['blender-samples']) : 32,
+          transparent: Boolean(flags.transparent),
+          timeoutMs: flags['blender-timeout'] !== undefined ? Number(flags['blender-timeout']) : 180_000,
+          texturePng: texture ? encodePNG(texture.width, texture.height, texture.rgba) : null,
+          pose,
+        })
+      : renderProjectPNG(renderProj, {
+          width,
+          height,
+          view: flags.view || 'iso',
+          yaw: flags.yaw !== undefined ? Number(flags.yaw) : undefined,
+          pitch: flags.pitch !== undefined ? Number(flags.pitch) : undefined,
+          mode: flags.mode || (texture ? 'textured' : 'shaded'),
+          ssaa: flags.ssaa !== undefined ? Number(flags.ssaa) : 1,
+          texture_filter: flags['texture-filter'],
+          perspective_correct: flags['no-perspective-correct'] ? false : undefined,
+          wireframe: Boolean(flags.wireframe),
+          showLocators: Boolean(flags['show-locators']),
+          locatorsXray: Boolean(flags['locators-xray']),
+          showBounds: Boolean(flags['show-bounds']),
+          showPivots: Boolean(flags['show-pivots']),
+          pivotsXray: flags['pivots-xray'] !== false,
+          grid: !flags['no-grid'],
+          seatPosition: parseSeatFlag(flags['seat-marker']),
+          seatMarkerXray: Boolean(flags['seat-xray']),
+          reference: loadRefOption(),
+          treadmillOffset: treadmillSpeed ? atTime * treadmillSpeed : 0,
+          texture,
+          pose,
+        });
     writeFileEnsureDir(flags.out, rendered.png);
     process.stdout.write(JSON.stringify({
       saved: flags.out,
       width: rendered.width,
       height: rendered.height,
-      triangles: rendered.triangles,
-      reference_triangles: rendered.reference_triangles,
+      triangles: rendered.triangles ?? null,
+      reference_triangles: rendered.reference_triangles ?? 0,
       textured: Boolean(texture),
+      render_engine: rendered.render_engine,
+      engine: rendered.engine,
+      ...(rendered.mode ? { mode: rendered.mode } : {}),
+      ...(rendered.ssaa ? { ssaa: rendered.ssaa } : {}),
+      ...(rendered.texture_filter ? { texture_filter: rendered.texture_filter } : {}),
+      ...(rendered.perspective_correct !== undefined ? { perspective_correct: rendered.perspective_correct } : {}),
+      ...(rendered.blender_version ? { blender_version: rendered.blender_version } : {}),
+      ...(rendered.samples ? { samples: rendered.samples } : {}),
+      duration_ms: rendered.duration_ms,
       bytes: rendered.png.length,
       ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}),
     }) + '\n');
@@ -953,6 +999,9 @@ export async function runCLI(argv = process.argv.slice(2)) {
       cols: flags.cols !== undefined ? Number(flags.cols) : undefined,
       frames,
       mode: flags.mode || (texture ? 'textured' : 'shaded'),
+      ssaa: flags.ssaa !== undefined ? Number(flags.ssaa) : 1,
+      texture_filter: flags['texture-filter'],
+      perspective_correct: flags['no-perspective-correct'] ? false : undefined,
       wireframe: Boolean(flags.wireframe),
       showLocators: Boolean(flags['show-locators']),
       locatorsXray: Boolean(flags['locators-xray']),
@@ -974,6 +1023,13 @@ export async function runCLI(argv = process.argv.slice(2)) {
       rows: sheet.rows,
       frames: sheet.frames,
       triangles: sheet.triangles,
+      render_engine: sheet.render_engine,
+      engine: sheet.engine,
+      mode: sheet.mode,
+      ssaa: sheet.ssaa,
+      texture_filter: sheet.texture_filter,
+      perspective_correct: sheet.perspective_correct,
+      duration_ms: sheet.duration_ms,
       bytes: sheet.png.length,
     }) + '\n');
     return 0;

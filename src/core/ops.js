@@ -3,7 +3,9 @@
  * auto-format detection/parsing, and bounded Undo/Redo session history.
  */
 
+import { readFileSync } from 'node:fs';
 import { randomUUID } from 'node:crypto';
+import { resolveJailedPath } from '../server/security.js';
 import {
   DISPLAY_SLOTS,
   FACE_NAMES,
@@ -41,6 +43,7 @@ import { buildClientEntityJSON, buildRenderControllerJSON } from './codecs/clien
 import {
   buildAttachableJSON,
   buildCustomMaterials,
+  buildCustomParticleAsset,
   buildLangAssets,
   buildPackIconPNG,
   buildParticleAsset,
@@ -1696,32 +1699,124 @@ export function buildBedrockPackArtifacts(project, opts = {}) {
       })
     : null;
 
-  // Optional complete RP assets (sounds, particles, custom materials, lang, pack_icon, spawn-egg item texture)
+  // Optional complete RP assets (request-only sounds/particles; zero placeholders by default)
   const assetCfg = opts.includeAssets
-    ? (typeof opts.rpAssets === 'object' && opts.rpAssets ? opts.rpAssets : { sounds: true, materials: true, lang: true, icon: true, spawnEggTexture: true })
+    ? (typeof opts.rpAssets === 'object' && opts.rpAssets
+      ? opts.rpAssets
+      : { sounds: false, particles: [], placeholder_sounds: false, placeholder_particles: false, materials: true, lang: true, icon: true, spawnEggTexture: true })
     : null;
   const particleAliases = {};
   const soundAliases = {};
+  const placeholderAssets = new Set();
+  const wsRoot = opts.workspaceRoot || process.cwd();
+  const readAssetFile = (filePath, kind) => {
+    try {
+      const full = resolveJailedPath(wsRoot, String(filePath), { mustBeFile: true });
+      return { full, buffer: readFileSync(full) };
+    } catch (e) {
+      const err = new Error(`${kind} file not found or inaccessible: '${filePath}' (${e.message})`);
+      err.code = kind === 'sound' ? 'missing_sound_file' : 'missing_particle_file';
+      err.fix = `Provide an existing workspace-relative path for ${kind} '${filePath}'.`;
+      err.statusCode = 400;
+      throw err;
+    }
+  };
   let eggTextureInfo = null;
   if (assetCfg) {
-    if (assetCfg.sounds !== false) {
+    const soundsSetting = assetCfg.sounds;
+    const allowPlaceholderSounds = assetCfg.placeholder_sounds === true || assetCfg.placeholderWav === true;
+    const allowPlaceholderParticles = assetCfg.placeholder_particles === true;
+
+    if (Array.isArray(soundsSetting) && soundsSetting.length > 0) {
+      // User-supplied audio list: copy verbatim, validate headers, never generate placeholders
+      const userFiles = soundsSetting.map((entry) => {
+        if (!entry || typeof entry !== 'object' || !entry.event) {
+          const err = new Error('Each entry in rpAssets.sounds must be { event, file } (or { event, fileName, buffer }).');
+          err.code = 'invalid_sound_entry';
+          err.fix = 'Pass [{ "event": "ambient", "file": "audio/ambient.wav" }].';
+          err.statusCode = 400;
+          throw err;
+        }
+        if (entry.buffer) {
+          return { event: entry.event, fileName: entry.fileName || entry.file || `${entry.event}.wav`, buffer: entry.buffer };
+        }
+        if (!entry.file) {
+          const err = new Error(`Sound event '${entry.event}' is missing 'file'.`);
+          err.code = 'missing_sound_file';
+          err.fix = `Supply a workspace audio path for event '${entry.event}'.`;
+          err.statusCode = 400;
+          throw err;
+        }
+        const loaded = readAssetFile(entry.file, 'sound');
+        return { event: entry.event, fileName: entry.file, buffer: loaded.buffer };
+      });
       const snd = buildSoundAssets({
         name: id,
         entityIdentifier: namespaceId,
-        events: Array.isArray(assetCfg.soundEvents) ? assetCfg.soundEvents : undefined,
-        includePlaceholderWav: assetCfg.placeholderWav !== false,
+        userFiles,
+        placeholders: false,
       });
       Object.assign(artifacts, snd.files);
       for (const ev of Object.keys(snd.soundEvents)) {
         soundAliases[ev] = snd.soundEvents[ev].sound;
       }
+    } else if (soundsSetting === 'definitions' || soundsSetting === true || (allowPlaceholderSounds && soundsSetting !== 'none')) {
+      // Definitions mode (legacy `sounds: true` redefined to definitions-only unless placeholder_sounds: true is explicit)
+      const snd = buildSoundAssets({
+        name: id,
+        entityIdentifier: namespaceId,
+        events: Array.isArray(assetCfg.soundEvents) ? assetCfg.soundEvents : undefined,
+        placeholders: allowPlaceholderSounds,
+        audiblePlaceholders: Boolean(assetCfg.audiblePlaceholders),
+      });
+      Object.assign(artifacts, snd.files);
+      for (const ev of Object.keys(snd.soundEvents)) {
+        soundAliases[ev] = snd.soundEvents[ev].sound;
+      }
+      if (snd.placeholderEvents.length > 0) placeholderAssets.add('sounds');
     }
+
     const pList = Array.isArray(assetCfg.particles) ? assetCfg.particles : [];
     for (const pSpec of pList) {
-      const pObj = typeof pSpec === 'string' ? { effect: pSpec } : pSpec;
-      const pAsset = buildParticleAsset({ name: id, ...pObj });
-      Object.assign(artifacts, pAsset.files);
-      particleAliases[pObj.alias || pObj.effect || 'sparkle'] = pAsset.identifier;
+      const pObj = typeof pSpec === 'string' ? { effect: pSpec } : (pSpec || {});
+      if (pObj.file || pObj.particleBuffer || pObj.particleJson) {
+        // Custom verbatim `.particle.json` copy (no generated sprite)
+        const pBuf = pObj.particleBuffer
+          ? pObj.particleBuffer
+          : (pObj.particleJson ? Buffer.from(typeof pObj.particleJson === 'string' ? pObj.particleJson : JSON.stringify(pObj.particleJson, null, 2) + '\n') : readAssetFile(pObj.file, 'particle').buffer);
+        const texBuf = pObj.textureBuffer
+          ? pObj.textureBuffer
+          : (pObj.texture ? readAssetFile(pObj.texture, 'particle_texture').buffer : null);
+        const pAsset = buildCustomParticleAsset({
+          name: id,
+          effect: pObj.effect,
+          fileName: pObj.file,
+          particleBuffer: pBuf,
+          textureBuffer: texBuf,
+        });
+        Object.assign(artifacts, pAsset.files);
+        particleAliases[pObj.alias || pObj.effect || pAsset.effect] = pAsset.identifier;
+      } else {
+        // Spec form: require user texture unless placeholder_particles: true is explicitly set
+        const texBuf = pObj.textureBuffer
+          ? pObj.textureBuffer
+          : (pObj.texture ? readAssetFile(pObj.texture, 'particle_texture').buffer : null);
+        if (!texBuf && !allowPlaceholderParticles) {
+          const effName = pObj.effect || 'sparkle';
+          const err = new Error(`Particle spec '${effName}' has no texture file and placeholder_particles is false.`);
+          err.code = 'particle_texture_required';
+          err.fix = `Supply "texture": "<workspace.png>" on particle '${effName}', or explicitly set placeholder_particles: true (CLI: --allow-placeholder-particles).`;
+          err.statusCode = 400;
+          throw err;
+        }
+        const pAsset = buildParticleAsset({ name: id, ...pObj, ...(texBuf ? { textureBuffer: texBuf } : {}) });
+        Object.assign(artifacts, pAsset.files);
+        if (pAsset.generatedSprite) placeholderAssets.add('particles');
+        particleAliases[pObj.alias || pObj.effect || 'sparkle'] = pAsset.identifier;
+      }
+    }
+    if (opts.metaOut && typeof opts.metaOut === 'object') {
+      opts.metaOut.placeholder_assets = [...placeholderAssets];
     }
     if (assetCfg.materials) {
       const mat = buildCustomMaterials({

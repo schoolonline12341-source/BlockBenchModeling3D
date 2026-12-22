@@ -39,6 +39,7 @@ import {
 import { decodePNG, encodePNG } from '../core/png.js';
 import { parseJSONWithComments } from '../core/json-safe.js';
 import { renderContactSheetPNG, renderProjectPNG } from '../core/renderer.js';
+import { detectBlender, renderProjectWithBlender } from '../core/blender-render.js';
 import { isRustAcceleratorAvailable } from '../core/rust-bridge.js';
 import { generateTemplateTexture, packUVAtlas } from '../core/uv.js';
 import { validateProject } from '../core/validator.js';
@@ -103,6 +104,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       engine: 'node',
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
+      ...detectBlender(),
       auth_required: authEnabled,
     });
     return;
@@ -117,6 +119,7 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       exports: ['bedrock', 'bedrock_old', 'voxel_shape', 'bbmodel', 'obj', 'stl', 'gltf', 'png', 'mcaddon'],
       rust_accelerator_active: false,
       rust_binary_present: isRustAcceleratorAvailable(),
+      ...detectBlender(),
       presets: ['empty', 'humanoid', 'block', 'crate', 'sword', 'quadruped', 'dragon', 'bird', 'fish', 'serpent', 'spider', 'small_biped'],
     });
     return;
@@ -246,16 +249,25 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     resolveJailedPath(workspaceRoot, outDirRel);
     const tex = loadOptionalTexture(body, workspaceRoot);
     const runtimeOnly = Boolean(body?.runtime_only);
+    const metaOut = {};
+    const rawRp = typeof body?.rp_assets === 'object' && body.rp_assets ? { ...body.rp_assets } : {};
+    if (body?.sounds !== undefined) rawRp.sounds = body.sounds;
+    if (body?.particles !== undefined) rawRp.particles = body.particles;
+    if (body?.placeholder_sounds === true) rawRp.placeholder_sounds = true;
+    if (body?.placeholder_particles === true) rawRp.placeholder_particles = true;
+    const hasRpOverrides = Object.keys(rawRp).length > 0;
     const artifacts = buildBedrockPackArtifacts(project, {
       name: body?.name || project.identifier,
       displayName: body?.display_name,
       texturePng: tex?.png || null,
       runtimeOnly,
+      workspaceRoot,
+      metaOut,
       includeExports: !runtimeOnly && body?.include_exports !== false,
       includeTurnaround: !runtimeOnly && body?.include_turnaround !== false,
       includeBehaviorPack: Boolean(body?.include_behavior_pack || body?.mcaddon_path || body?.archetype || body?.behavior || body?.movement),
-      includeAssets: Boolean(body?.include_assets || body?.mcaddon_path || body?.rp_assets),
-      rpAssets: body?.rp_assets,
+      includeAssets: Boolean(body?.include_assets || body?.mcaddon_path || hasRpOverrides),
+      rpAssets: hasRpOverrides ? rawRp : undefined,
       clientEntity: body?.client_entity,
       renderController: body?.render_controller,
       archetype: body?.archetype,
@@ -294,8 +306,8 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       writeFileSync(mcFull, mcBuf);
       mcaddonInfo = { path: String(body.mcaddon_path), bytes: mcBuf.length };
     }
-    const validation = body?.validate_pack !== false ? validateFullPack(artifacts) : null;
-    sendJSON(200, { out_dir: outDirRel, mcaddon: mcaddonInfo, validation, files: written });
+    const validation = body?.validate_pack !== false ? validateFullPack(artifacts, { allowPlaceholderSounds: rawRp.placeholder_sounds === true }) : null;
+    sendJSON(200, { out_dir: outDirRel, mcaddon: mcaddonInfo, placeholder_assets: metaOut.placeholder_assets || [], validation, files: written });
     return;
   }
 
@@ -525,33 +537,59 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
     const renderProj = previewInfo.cubes.length > 0
       ? (() => { const cp = cloneProject(project); cp.cubes.push(...previewInfo.cubes); return cp; })()
       : project;
-    const rendered = renderProjectPNG(renderProj, {
-      width: body?.width ?? 512,
-      height: body?.height ?? 512,
-      view: body?.view || 'iso',
-      yaw: body?.yaw,
-      pitch: body?.pitch,
-      mode: body?.mode || (tex ? 'textured' : 'shaded'),
-      wireframe: Boolean(body?.wireframe),
-      showLocators: Boolean(body?.show_locators),
-      locatorsXray: Boolean(body?.locators_xray),
-      showBounds: Boolean(body?.show_bounds),
-      showPivots: Boolean(body?.show_pivots),
-      pivotsXray: body?.pivots_xray !== false,
-      seatPosition: body?.seat_locator || body?.seat_position || undefined,
-      seatMarkerXray: Boolean(body?.seat_xray),
-      reference: refOpt,
-      ...(body?.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(body.treadmill_speed || 0) } : {}),
-      grid: body?.grid !== false,
-      texture: tex,
-      pose,
-    });
+    const renderEngine = String(body?.render_engine || 'software').toLowerCase();
+    const rendered = renderEngine === 'blender'
+      ? await renderProjectWithBlender(renderProj, {
+          width: body?.width ?? 512,
+          height: body?.height ?? 512,
+          view: body?.view || 'iso',
+          yaw: body?.yaw,
+          pitch: body?.pitch,
+          samples: body?.blender_samples ?? 32,
+          transparent: Boolean(body?.transparent),
+          timeoutMs: body?.blender_timeout ?? 180_000,
+          texturePng: tex ? encodePNG(tex.width, tex.height, tex.rgba) : null,
+          pose,
+        })
+      : renderProjectPNG(renderProj, {
+          width: body?.width ?? 512,
+          height: body?.height ?? 512,
+          view: body?.view || 'iso',
+          yaw: body?.yaw,
+          pitch: body?.pitch,
+          mode: body?.mode || (tex ? 'textured' : 'shaded'),
+          ssaa: body?.ssaa ?? 1,
+          texture_filter: body?.texture_filter,
+          perspective_correct: body?.perspective_correct,
+          wireframe: Boolean(body?.wireframe),
+          showLocators: Boolean(body?.show_locators),
+          locatorsXray: Boolean(body?.locators_xray),
+          showBounds: Boolean(body?.show_bounds),
+          showPivots: Boolean(body?.show_pivots),
+          pivotsXray: body?.pivots_xray !== false,
+          seatPosition: body?.seat_locator || body?.seat_position || undefined,
+          seatMarkerXray: Boolean(body?.seat_xray),
+          reference: refOpt,
+          ...(body?.treadmill_speed !== undefined ? { treadmillOffset: atTime * Number(body.treadmill_speed || 0) } : {}),
+          grid: body?.grid !== false,
+          texture: tex,
+          pose,
+        });
     if (query.get('format') === 'json') {
       sendJSON(200, {
         width: rendered.width,
         height: rendered.height,
-        triangles: rendered.triangles,
-        reference_triangles: rendered.reference_triangles,
+        triangles: rendered.triangles ?? null,
+        reference_triangles: rendered.reference_triangles ?? 0,
+        render_engine: rendered.render_engine,
+        engine: rendered.engine,
+        ...(rendered.mode ? { mode: rendered.mode } : {}),
+        ...(rendered.ssaa ? { ssaa: rendered.ssaa } : {}),
+        ...(rendered.texture_filter ? { texture_filter: rendered.texture_filter } : {}),
+        ...(rendered.perspective_correct !== undefined ? { perspective_correct: rendered.perspective_correct } : {}),
+        ...(rendered.blender_version ? { blender_version: rendered.blender_version } : {}),
+        ...(rendered.samples ? { samples: rendered.samples } : {}),
+        duration_ms: rendered.duration_ms,
         ...(previewInfo.enabled_plugins.length > 0 ? { enabled_plugins: previewInfo.enabled_plugins, preview_overlays: previewInfo.overlays } : {}),
         png_base64: rendered.png.toString('base64'),
       });
@@ -617,6 +655,9 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
       cols: body?.cols,
       frames,
       mode: body?.mode || (tex ? 'textured' : 'shaded'),
+      ssaa: body?.ssaa ?? 1,
+      texture_filter: body?.texture_filter,
+      perspective_correct: body?.perspective_correct,
       wireframe: Boolean(body?.wireframe),
       showLocators: Boolean(body?.show_locators),
       locatorsXray: Boolean(body?.locators_xray),
@@ -634,6 +675,13 @@ export async function handleApiRoute({ method, pathname, query, body, workspaceR
         width: sheet.width,
         height: sheet.height,
         frames: sheet.frames,
+        render_engine: sheet.render_engine,
+        engine: sheet.engine,
+        mode: sheet.mode,
+        ssaa: sheet.ssaa,
+        texture_filter: sheet.texture_filter,
+        perspective_correct: sheet.perspective_correct,
+        duration_ms: sheet.duration_ms,
         png_base64: sheet.png.toString('base64'),
       });
     } else {

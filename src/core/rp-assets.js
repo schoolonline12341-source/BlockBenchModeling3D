@@ -48,33 +48,110 @@ export function buildPlaceholderWAV({ durationSec = 0.25, sampleRate = 16000, fr
 }
 
 /**
- * Build `sounds.json` + `sounds/sound_definitions.json` + optional WAV placeholders.
+ * Check whether `buf` starts with a parseable RIFF/WAVE or OggS header.
+ */
+export function isValidAudioBuffer(buf, ext = '') {
+  if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) return false;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  const e = String(ext || '').toLowerCase();
+  if (e === '.wav') {
+    return b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WAVE';
+  }
+  if (e === '.ogg') {
+    return b.length >= 4 && b.subarray(0, 4).toString('ascii') === 'OggS';
+  }
+  const isWav = b.length >= 12 && b.subarray(0, 4).toString('ascii') === 'RIFF' && b.subarray(8, 12).toString('ascii') === 'WAVE';
+  const isOgg = b.length >= 4 && b.subarray(0, 4).toString('ascii') === 'OggS';
+  return isWav || isOgg;
+}
+
+/**
+ * Detect an all-zero (silent) PCM WAV file (defense-in-depth placeholder warning).
+ */
+export function isSilentWAVBuffer(buf) {
+  if (!Buffer.isBuffer(buf) && !(buf instanceof Uint8Array)) return false;
+  const b = Buffer.isBuffer(buf) ? buf : Buffer.from(buf);
+  if (b.length < 44) return false;
+  if (b.subarray(0, 4).toString('ascii') !== 'RIFF' || b.subarray(8, 12).toString('ascii') !== 'WAVE') return false;
+  let off = 12;
+  while (off + 8 <= b.length) {
+    const chunkId = b.subarray(off, off + 4).toString('ascii');
+    const chunkSize = b.readUInt32LE(off + 4);
+    const dataStart = off + 8;
+    const dataEnd = Math.min(b.length, dataStart + chunkSize);
+    if (chunkId === 'data') {
+      if (dataEnd <= dataStart) return true;
+      for (let i = dataStart; i < dataEnd; i++) {
+        if (b[i] !== 0) return false;
+      }
+      return true;
+    }
+    off = dataStart + chunkSize + (chunkSize & 1);
+  }
+  return false;
+}
+
+/**
+ * Build `sounds.json` + `sounds/sound_definitions.json` + user audio files (or explicitly approved placeholders).
+ * Defaults: `placeholders = false` (legacy `includePlaceholderWav` only enables placeholders when strictly `true`).
  */
 export function buildSoundAssets(opts = {}) {
   const id = sanitize(opts.name || 'mob');
   const ns = opts.namespace || 'custom';
   const entityId = opts.entityIdentifier || `${ns}:${id}`;
-  const events = Array.isArray(opts.events) && opts.events.length > 0
-    ? opts.events
-    : ['ambient', 'hurt', 'death', 'step', 'attack'];
-  const includePlaceholders = opts.includePlaceholderWav !== false;
+  const hasUserFiles = Array.isArray(opts.userFiles) && opts.userFiles.length > 0;
+  const allowPlaceholders = !hasUserFiles && (opts.placeholders === true || (opts.placeholders === undefined && opts.includePlaceholderWav === true));
 
   const entityEvents = {};
   const definitions = {};
   const files = {};
+  const placeholderEvents = [];
+  const referencedFiles = [];
   const eventFreq = { ambient: 330, hurt: 220, death: 140, step: 110, attack: 440, baby: 520, angry: 200, eat: 280 };
 
-  for (const ev of events) {
-    const defKey = `mob.${id}.${ev}`;
-    entityEvents[ev] = { sound: defKey, volume: 0.9, pitch: ev === 'baby' ? [1.25, 1.5] : [0.9, 1.1] };
-    const wavRel = `sounds/mob/${id}/${ev}.wav`;
-    const wavRef = `sounds/mob/${id}/${ev}`;
-    definitions[defKey] = {
-      category: 'neutral',
-      sounds: [{ name: wavRef, volume: 0.9 }],
-    };
-    if (includePlaceholders) {
-      files[wavRel] = buildPlaceholderWAV({ durationSec: 0.2, freqHz: opts.audiblePlaceholders ? (eventFreq[ev] || 300) : 0 });
+  if (hasUserFiles) {
+    for (const uf of opts.userFiles) {
+      const ev = sanitize(uf.event || 'ambient');
+      const rawName = String(uf.fileName || `${ev}.wav`);
+      const extMatch = rawName.toLowerCase().match(/(\.(?:wav|ogg))$/);
+      const ext = extMatch ? extMatch[1] : '.wav';
+      const buf = Buffer.isBuffer(uf.buffer) ? uf.buffer : Buffer.from(uf.buffer || []);
+      if (!isValidAudioBuffer(buf, ext)) {
+        const err = new Error(`Invalid audio header for sound event '${ev}' (${rawName}). Expected a valid RIFF/WAVE (.wav) or OggS (.ogg) file.`);
+        err.code = 'invalid_audio_file';
+        err.fix = `Replace '${rawName}' with a valid .wav (RIFF/WAVE) or .ogg (OggS) audio file.`;
+        err.statusCode = 400;
+        throw err;
+      }
+      const defKey = `mob.${id}.${ev}`;
+      const relFile = `sounds/mob/${id}/${ev}${ext}`;
+      const soundRef = `sounds/mob/${id}/${ev}`;
+      entityEvents[ev] = { sound: defKey, volume: 0.9, pitch: ev === 'baby' ? [1.25, 1.5] : [0.9, 1.1] };
+      definitions[defKey] = {
+        category: 'neutral',
+        sounds: [{ name: soundRef, volume: 0.9 }],
+      };
+      files[relFile] = buf;
+      referencedFiles.push(relFile);
+    }
+  } else {
+    const events = Array.isArray(opts.events) && opts.events.length > 0
+      ? opts.events
+      : ['ambient', 'hurt', 'death', 'step', 'attack'];
+    for (const ev of events) {
+      const defKey = `mob.${id}.${ev}`;
+      entityEvents[ev] = { sound: defKey, volume: 0.9, pitch: ev === 'baby' ? [1.25, 1.5] : [0.9, 1.1] };
+      const wavRel = `sounds/mob/${id}/${ev}.wav`;
+      const wavRef = `sounds/mob/${id}/${ev}`;
+      definitions[defKey] = {
+        category: 'neutral',
+        sounds: [{ name: wavRef, volume: 0.9 }],
+      };
+      referencedFiles.push(wavRel);
+      if (allowPlaceholders) {
+        files[wavRel] = buildPlaceholderWAV({ durationSec: 0.2, freqHz: opts.audiblePlaceholders ? (eventFreq[ev] || 300) : 0 });
+        placeholderEvents.push(ev);
+      }
     }
   }
 
@@ -95,7 +172,7 @@ export function buildSoundAssets(opts = {}) {
     sound_definitions: definitions,
   }, null, 2) + '\n';
 
-  return { files, soundEvents: entityEvents, definitionKeys: Object.keys(definitions) };
+  return { files, soundEvents: entityEvents, definitionKeys: Object.keys(definitions), placeholderEvents, referencedFiles };
 }
 
 function parseHexRGB(hex, fallback = [180, 220, 140]) {
@@ -167,13 +244,76 @@ export function buildParticleAsset(opts = {}) {
     },
   };
 
+  const files = {
+    [`particles/${id}_${effectName}.particle.json`]: JSON.stringify(particleJson, null, 2) + '\n',
+  };
+  let generatedSprite = false;
+  if (opts.textureBuffer) {
+    files[`${texPath}.png`] = Buffer.isBuffer(opts.textureBuffer) ? opts.textureBuffer : Buffer.from(opts.textureBuffer);
+  } else {
+    files[`${texPath}.png`] = buildParticleSpritePNG(color);
+    generatedSprite = true;
+  }
+
   return {
     identifier,
     textureRef: texPath,
-    files: {
-      [`particles/${id}_${effectName}.particle.json`]: JSON.stringify(particleJson, null, 2) + '\n',
-      [`${texPath}.png`]: buildParticleSpritePNG(color),
-    },
+    generatedSprite,
+    files,
+  };
+}
+
+/**
+ * Copy a requester-supplied custom `.particle.json` verbatim (preserving its internal identifier)
+ * and optional PNG texture without generating any placeholder sprite.
+ */
+export function buildCustomParticleAsset(opts = {}) {
+  const id = sanitize(opts.name || 'mob');
+  const rawBuf = Buffer.isBuffer(opts.particleBuffer)
+    ? opts.particleBuffer
+    : Buffer.from(String(opts.particleJson || ''), 'utf8');
+  let parsed;
+  try {
+    parsed = JSON.parse(rawBuf.toString('utf8'));
+  } catch (e) {
+    const err = new Error(`Invalid custom particle JSON (${opts.fileName || 'custom.particle.json'}): ${e.message}`);
+    err.code = 'invalid_particle_json';
+    err.fix = 'Ensure the custom particle file is valid JSON matching Bedrock particle_effect format 1.10.0.';
+    err.statusCode = 400;
+    throw err;
+  }
+  const identifier = parsed?.particle_effect?.description?.identifier;
+  if (!identifier || typeof identifier !== 'string') {
+    const err = new Error(`Custom particle file '${opts.fileName || 'custom.particle.json'}' is missing particle_effect.description.identifier.`);
+    err.code = 'invalid_particle_json';
+    err.fix = 'Add particle_effect.description.identifier to the custom .particle.json file.';
+    err.statusCode = 400;
+    throw err;
+  }
+  const rawTexRef = parsed?.particle_effect?.description?.basic_render_parameters?.texture || null;
+  const cleanTexRef = rawTexRef ? String(rawTexRef).replace(/\.png$/i, '') : null;
+  const effectSlug = sanitize(opts.effect || identifier.split(':').pop() || 'custom');
+  const outRel = `particles/${id}_${effectSlug}.particle.json`;
+  const files = {
+    [outRel]: rawBuf,
+  };
+  if (opts.textureBuffer) {
+    if (!cleanTexRef) {
+      const err = new Error(`Custom particle '${identifier}' supplied a texture but declares no basic_render_parameters.texture path.`);
+      err.code = 'missing_particle_texture_ref';
+      err.fix = 'Set particle_effect.description.basic_render_parameters.texture in the custom .particle.json file.';
+      err.statusCode = 400;
+      throw err;
+    }
+    files[`${cleanTexRef}.png`] = Buffer.isBuffer(opts.textureBuffer) ? opts.textureBuffer : Buffer.from(opts.textureBuffer);
+  }
+  return {
+    identifier,
+    textureRef: cleanTexRef,
+    effect: effectSlug,
+    custom: true,
+    generatedSprite: false,
+    files,
   };
 }
 

@@ -9,6 +9,7 @@
 import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join, relative, sep } from 'node:path';
 import { parseJSONWithComments } from './json-safe.js';
+import { isSilentWAVBuffer } from './rp-assets.js';
 
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const VANILLA_MATERIALS = new Set([
@@ -115,6 +116,9 @@ export function validateFullPack(filesOrDir, opts = {}) {
   const particleIds = new Set();
   const particleTexRefs = [];
   const soundKeys = new Set();
+  const soundFileRefs = [];
+  const audioPaths = new Set();
+  const placeholderSoundFiles = [];
   const customMaterials = new Set();
   const texRefs = new Set();
   const clientEntities = [];
@@ -152,6 +156,26 @@ export function validateFullPack(filesOrDir, opts = {}) {
             message: `Texture ${w}x${h} exceeds budget (${budgets.maxTextureDim}px).`,
             fix: `Downscale '${rel}' to <= ${budgets.maxTextureDim}px per side.`,
           });
+        }
+      }
+      continue;
+    }
+    if (low.endsWith('.wav') || low.endsWith('.ogg')) {
+      audioPaths.add(rel.replace(/\.(wav|ogg)$/i, ''));
+      audioPaths.add(rel);
+      if (low.endsWith('.wav')) {
+        const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
+        if (isSilentWAVBuffer(buf)) {
+          placeholderSoundFiles.push(rel);
+          if (!opts.allowPlaceholderSounds) {
+            issues.push({
+              check: 'placeholder_sound',
+              severity: 'warning',
+              file: rel,
+              message: `Audio file '${rel}' is all-silent PCM WAV (looks like a placeholder sound).`,
+              fix: 'Replace with real recorded audio or explicitly approve placeholder_sounds: true (CLI: --allow-placeholder-sounds).',
+            });
+          }
         }
       }
       continue;
@@ -232,7 +256,13 @@ export function validateFullPack(filesOrDir, opts = {}) {
       if (pt) particleTexRefs.push({ file: rel, id: j.particle_effect.description.identifier, tex: pt.replace(/\.png$/i, '') });
     }
     if (j.sound_definitions && typeof j.sound_definitions === 'object') {
-      for (const k of Object.keys(j.sound_definitions)) soundKeys.add(k);
+      for (const [k, def] of Object.entries(j.sound_definitions)) {
+        soundKeys.add(k);
+        for (const sEntry of Array.isArray(def?.sounds) ? def.sounds : []) {
+          const sPath = typeof sEntry === 'string' ? sEntry : sEntry?.name;
+          if (sPath) soundFileRefs.push({ file: rel, key: k, ref: String(sPath).replace(/\.(wav|ogg)$/i, '') });
+        }
+      }
     }
     if (j['minecraft:client_entity']?.description) {
       clientEntities.push({ file: rel, desc: j['minecraft:client_entity'].description });
@@ -280,7 +310,18 @@ export function validateFullPack(filesOrDir, opts = {}) {
     }
   }
 
-  // 3. Deferred particle texture & manifest cross-pack UUID dependency checks
+  // 3. Deferred particle texture, audio file & manifest cross-pack UUID dependency checks
+  for (const sf of soundFileRefs) {
+    if (!audioPaths.has(sf.ref)) {
+      issues.push({
+        check: 'missing_sound_file',
+        severity: 'error',
+        file: sf.file,
+        message: `Sound definition '${sf.key}' references missing audio file '${sf.ref}.wav' (or .ogg).`,
+        fix: `Supply '${sf.ref}.wav' / '.ogg', set rpAssets.sounds: false, or explicitly pass placeholder_sounds: true.`,
+      });
+    }
+  }
   for (const pt of particleTexRefs) {
     if (!texRefs.has(pt.tex)) {
       issues.push({
@@ -550,6 +591,8 @@ export function validateFullPack(filesOrDir, opts = {}) {
       textures: texRefs.size,
       particles: particleIds.size,
       sounds: soundKeys.size,
+      audio_files: audioPaths.size / 2,
+      placeholder_sounds: placeholderSoundFiles.length,
     },
     issues,
   };
