@@ -1,0 +1,44 @@
+{
+  "name": "storm_wyvern",
+  "displayName": "Storm Wyvern",
+  "template": "dragon",
+  "archetype": "boss",
+  "behavior": {
+    "movement": "fly",
+    "boss": {
+      "name": "Storm Wyvern",
+      "hud_range": 55,
+      "should_darken_sky": true
+    },
+    "attack": { "type": "melee", "damage": 12 },
+    "targetFamilies": ["player"],
+    "hurtByTarget": true,
+    "knockbackResistance": 0.85,
+    "fireImmune": true
+  },
+  "health": 350,
+  "movementSpeed": 0.35,
+  "spawnEggBase": "#2d3b55",
+  "spawnEggOverlay": "#7dd3fc",
+  "spawnRules": {
+    "biomes": ["mountains"],
+    "weight": 2,
+    "herd": { "min": 1, "max": 1 }
+  },
+  "lootTable": {
+    "drops": [
+      { "item": "minecraft:diamond", "min": 2, "max": 4, "looting": true }
+    ]
+  },
+  "rpAssets": {
+    "sounds": false,
+    "particles": [],
+    "placeholder_sounds": false,
+    "placeholder_particles": false,
+    "materials": true,
+    "lang": true,
+    "icon": true,
+    "spawnEggTexture": true
+  },
+  "includeTestFunction": false
+}

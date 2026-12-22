@@ -1,0 +1,34 @@
+{
+  "name": "moss_fox",
+  "displayName": "Moss Fox",
+  "template": "quadruped",
+  "archetype": "passive",
+  "behavior": {
+    "movement": "walk"
+  },
+  "health": 16,
+  "movementSpeed": 0.3,
+  "spawnEggBase": "#4e6e4a",
+  "spawnEggOverlay": "#c8dfaa",
+  "spawnRules": {
+    "biomes": ["forest"],
+    "weight": 10,
+    "herd": { "min": 2, "max": 4 }
+  },
+  "lootTable": {
+    "drops": [
+      { "item": "minecraft:leather", "min": 1, "max": 2, "looting": true }
+    ]
+  },
+  "rpAssets": {
+    "sounds": false,
+    "particles": [],
+    "placeholder_sounds": false,
+    "placeholder_particles": false,
+    "materials": true,
+    "lang": true,
+    "icon": true,
+    "spawnEggTexture": true
+  },
+  "includeTestFunction": false
+}
