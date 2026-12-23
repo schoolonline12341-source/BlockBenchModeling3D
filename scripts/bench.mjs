@@ -21,7 +21,7 @@ import { packUVAtlas } from '../src/core/uv.js';
 import { validateProject } from '../src/core/validator.js';
 
 const ROOT = resolve(fileURLToPath(new URL('.', import.meta.url)), '..');
-const GEO_PATH = resolve(ROOT, 'examples/aegis_dragonling.geo.json');
+const GEO_PATH = resolve(ROOT, 'tests/fixtures/aegis_dragonling.geo.json');
 const GEO_RAW = readFileSync(GEO_PATH, 'utf8');
 const GEO_JSON = JSON.parse(GEO_RAW);
 

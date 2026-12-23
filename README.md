@@ -15,30 +15,54 @@ A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** bui
 > 2. `rustc` / `cargo` are **not installed** in the sandbox where this project was created (and `static.rust-lang.org` / `crates.io` are unreachable there). As a result, `rust/bedrock-core` was written with **zero external crates** (pure Rust 2021 `std`) and includes `#[cfg(test)]` unit tests so it builds and tests offline. GitHub Actions (`.github/workflows/rust-release.yml`) **compiles, passes `cargo test`, builds release binaries, and runs `npm run bench` across Linux (`x86_64`), Windows (`x86_64`), and macOS (`arm64`)** (verified in CI run `50844204046` & `50847038676`), and publishes pre-built binaries to GitHub Releases on `v*` tags. (Note: `50844204046`'s macOS Node test step caught a `/var` → `/private/var` `realpathSync` mismatch in `tests/server-cli-mcp.test.js`, fixed in `db9b2c2`.) Run `npm run build:rust && npm run test:rust && npm run bench` locally to benchmark it against Node.js.
 > 3. The Node.js engine (`v1.9.0`, `engine: "node"`, `rust_accelerator_active: false`), CLI, secured HTTP API (**25 API routes** + `GET /` UI), MCP server (**23 tools**, jailed workspace storage CRUD + inline PNG returns), opt-in plugin system (**21 clean-room headless plugins** under `plugins/`, disabled by default), and **70/70 tests** (`1 skipped`: optional real Blender smoke render because `blender` is not installed in this sandbox) ran and passed end-to-end.
 > 4. **Breaking change — request-only sounds & particles:** Default mob/pack builds emit **no** `sounds.json`, `sound_definitions.json`, `.wav`/`.ogg`, `.particle.json`, or generated particle sprites (`rpAssets: { sounds: false, particles: [], placeholder_sounds: false, placeholder_particles: false }`). Legacy `sounds: true` is redefined to definitions-only (`sounds: "definitions"`) — it **no longer** generates silent placeholder WAV files unless `placeholder_sounds: true` (`--allow-placeholder-sounds`) is explicitly passed, and particle specs require a user `texture` unless `placeholder_particles: true` (`--allow-placeholder-particles`) is explicit. Placeholders are always surfaced in `placeholder_assets`.
-> 5. **Two-tier renderer:** Default fast software rasterizer (`src/core/renderer.js`, `render_engine: "software"`, `engine: "node"`) supports `lit` mode (Lambert + hemisphere ambient + `src-over` alpha blending), `perspective_correct`, `texture_filter: "nearest" | "bilinear"` (forced `nearest` in `uv_heatmap`/`normals`/`wireframe`), and `ssaa: 1 | 2 | 4` with crisp 1px overlays. Optional beauty tier (`--render-engine blender`, `scripts/blender_render.py`) probes `BEDROCK_BLENDER_BIN` or `blender` on `PATH` and enforces `Closest` texture interpolation and AgX/Filmic tone mapping. `blender` is **not installed** in this sandbox — run `node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png --render-engine blender --blender-samples 32 -o beauty.png` locally to test it.
+> 5. **Two-tier renderer:** Default fast software rasterizer (`src/core/renderer.js`, `render_engine: "software"`, `engine: "node"`) supports `lit` mode (Lambert + hemisphere ambient + `src-over` alpha blending), `perspective_correct`, `texture_filter: "nearest" | "bilinear"` (forced `nearest` in `uv_heatmap`/`normals`/`wireframe`), and `ssaa: 1 | 2 | 4` with crisp 1px overlays. Optional beauty tier (`--render-engine blender`, `scripts/blender_render.py`) probes `BEDROCK_BLENDER_BIN` or `blender` on `PATH` and enforces `Closest` texture interpolation and AgX/Filmic tone mapping. `blender` is **not installed** in this sandbox — run `node bin/bedrock-bb.js render examples/celestial_stag.geo.json --texture examples/celestial_stag.png --render-engine blender --blender-samples 32 -o beauty.png` locally to test it.
 > 6. **Opt-in Plugins (`plugins/`):** 21 clean-room Blockbench plugin ports live under repo-root `plugins/<id>/{about.md,<id>.js}` (see [`plugins/README.md`](plugins/README.md) for the full §3 audit table of all 16 built-in equivalents, upstream attributions, and clean-room license notes). Zero plugins load or run by default — activate per call via `plugins: ["<id>"]` (CLI: `--plugin <id>`). Preview-class plugins (`animated_platforms`, `reference_models`, `hitbox_guard`) never mutate projects or leak into exports.
 > 4. **Scope status (honest matrix):** **P0 (complete spawnable mob)** & **P1 (creature templates, 18 animation presets, state controller, Molang life simulation)** are implemented in `v1.8.0` — incl. customizable client entities & render controllers, rich Behavior Pack builder, real `spawn_rules`/`loot_tables`, RP assets (`sounds.json`, `sound_definitions.json`, WAV placeholders, `.particle.json` + sprites, custom `.material`, `texts/en_US.lang`, spawn-egg item texture, `pack_icon.png`, attachables), whole-pack validator, unified Mob Project loader/builder, and runtime-only `.mcaddon` ZIP packaging. **P2** (interactive WebGL/3D GUI editor, gizmos, UV/painter canvas, timeline & state-graph UI) and **P3** (custom items/recipes/trading tables, `@minecraft/server` scripts, multi-version in-game client tests) are **not** built yet.
 > 4. Full REA Evidence IDs, SHA-256 digests, and tool notes are recorded in [`docs/rea-evidence-ledger.md`](docs/rea-evidence-ledger.md).
 
 ## Visual Showcase
 
-All renders below were generated directly by `bedrock-bb`'s pure-JS Z-buffered software rasterizer from `examples/aegis_dragonling.{geo.json,animation.json,png}` (15 bones, 69 cubes, 4 locators, 128×64 Box UV atlas) and `examples/guardian_bot.geo.json`:
+All renders below were generated directly by `bedrock-bb`'s pure-JS Z-buffered software rasterizer (`--mode lit --texture-filter nearest`, `ssaa: 2` on hero shots) from the four showcase examples in `examples/`. Every model validates with **`0` errors and `0` warnings**.
 
-| Textured Hero Shot (`--show-locators`) | `v1.6.0` Preview Overlays (seat crosshair, tinted reference, treadmill) |
+### Simple Examples (no plugins)
+
+Built purely with built-in `create-creature`, `edit`, `pack-uv`, `paint` (`fur`, `scales`, `fabric`, `metal`, `glow`, `gradient`, `draw_pattern`, `auto_shade`), and `animate-edit`.
+
+| Lantern Fox (`examples/lantern_fox.*`) — 12 bones, 29 cubes, 2 locators, 64×64 | Coral Sprite (`examples/coral_sprite.*`) — 7 bones, 18 cubes, 1 locator, 64×32 |
 | :---: | :---: |
-| ![Aegis Dragonling hero render with yellow locator crosshairs](docs/images/aegis_hero.png) | ![Aegis Dragonling with coral-tinted Guardian Bot scale reference, magenta seat marker, and treadmill grid](docs/images/v16_overlays_demo.png) |
+| ![Lantern Fox hero render](docs/images/lantern_fox_hero.png) | ![Coral Sprite hero render](docs/images/coral_sprite_hero.png) |
+
+**Lantern Fox — 4-View Turnaround (`iso,front,right,back`):**
+
+![Lantern Fox 4-view turnaround sheet](docs/images/lantern_fox_sheet.png)
+
+**Coral Sprite — 6-Frame Swim Strip (`animation.coral_sprite.glide`):**
+
+![Coral Sprite 6-frame swim strip](docs/images/coral_sprite_swim.png)
+
+### Advanced Example (opt-in plugins)
+
+**Obsidian Sentinel (`examples/obsidian_sentinel.*`)** — 9 bones, 48 cubes, 2 locators, 128×128. Uses opt-in plugins `shape_generator` (sphere chest core & stepped cone spikes), `true_mirror` (symmetric chest ribs, arms, and legs), `repeat_it` (6-shard radial halo), `noise_composite` (`grain` & `multi_gradient`), and `baked_ambient_occlusion` (`bake_ao`).
+
+| Hero Shot (`animation.obsidian_sentinel.guard`) | 4-View Turnaround (`iso,front,right,back`) |
+| :---: | :---: |
+| ![Obsidian Sentinel hero render](docs/images/obsidian_sentinel_hero.png) | ![Obsidian Sentinel 4-view turnaround sheet](docs/images/obsidian_sentinel_sheet.png) |
+
+### Superior Example (everything combined)
+
+**Celestial Stag (`examples/celestial_stag.*` + `celestial_stag.mcaddon`)** — 14 bones, 85 cubes, 3 locators, 128×128. Combines built-in sculpting, pixel painting, custom keyframed animations (`idle`, `astral_cast`), debug overlays (`--show-locators --show-bounds --show-pivots --seat-marker seat`), runtime-only `.mcaddon` export (`23,945 B`, `valid: true`, `errors: 0`, `placeholder_assets: []`), and 7 opt-in plugins: `shape_generator` (astral chest orb & floating crown torus), `repeat_it` (8 radial sun-rays & 4 orbiting shards), `true_mirror` (branching antlers, ears, mantle, pauldrons, and all four legs), `outline_creator` (core orb aura shell), `noise_composite` (`grain` & `multi_gradient`), `brush_extras` (`scatter_brush` starfield mantle), and `baked_ambient_occlusion` (`bake_ao`).
+
+| Hero Shot (`animation.celestial_stag.astral_cast`) | Debug Overlays (`--show-locators --show-bounds --show-pivots --seat-marker seat`) |
+| :---: | :---: |
+| ![Celestial Stag hero render](docs/images/celestial_stag_hero.png) | ![Celestial Stag debug overlays render](docs/images/celestial_stag_debug.png) |
 
 **4-View Turnaround Sheet (`iso,front,right,back`):**
 
-![Aegis Dragonling 4-view turnaround sheet](docs/images/aegis_turnaround.png)
+![Celestial Stag 4-view turnaround sheet](docs/images/celestial_stag_turnaround.png)
 
-**6-Frame Hover Animation Strip (`animation.aegis_dragonling.hover`):**
+**6-Frame Astral Cast Strip (`animation.celestial_stag.astral_cast`):**
 
-![Aegis Dragonling 6-frame hover animation strip](docs/images/aegis_hover_strip.png)
-
-**`v1.7.0` Debug Overlays (`--show-bounds --show-pivots` vs `--mode uv_heatmap`):**
-
-![Aegis Dragonling visible_bounds/collision_box wireframes, bone pivot RGB gizmos, hierarchy connectors, and UV overlap/mirroring heatmap](docs/images/v17_debug_overlays.png)
+![Celestial Stag 6-frame astral cast strip](docs/images/celestial_stag_cast_strip.png)
 
 ## Supported Bedrock Formats
 
@@ -84,34 +108,34 @@ node bin/bedrock-bb.js export-bp models/my_mob.bbmodel --out-dir packs/my_mob_bp
 
 # Auto-mirror limbs, apply Molang behavior presets, or inspect visual debug overlays
 node bin/bedrock-bb.js edit examples/guardian_bot.geo.json --op '{"type":"apply_animation_preset","preset":"head_look"}' -o bot_look.geo.json
-node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
-  --show-bounds --show-pivots -o debug_bounds.png
-node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --mode uv_heatmap -o uv_heatmap.png
+node bin/bedrock-bb.js render examples/celestial_stag.geo.json --texture examples/celestial_stag.png \
+  --show-bounds --show-pivots --show-locators --seat-marker seat -o debug_bounds.png
+node bin/bedrock-bb.js render examples/celestial_stag.geo.json --mode uv_heatmap -o uv_heatmap.png
 
 # Inspect UV coordinates & texture coverage
-node bin/bedrock-bb.js texture-info examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png
+node bin/bedrock-bb.js texture-info examples/celestial_stag.geo.json --texture examples/celestial_stag.png
 
-# Render hero shot (with locator crosshairs), v1.6 preview overlays, 4-view turnaround, and 6-frame animation strip
-node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
-  --show-locators --yaw 145 --pitch 20 -o docs/images/aegis_hero.png
-node bin/bedrock-bb.js render examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
-  --yaw 145 --pitch 20 --seat-marker 0,18,0 --seat-xray \
-  --reference-geo examples/guardian_bot.geo.json --reference-offset 38,0,0 --reference-tint '#FF6644' \
-  --treadmill-speed 4 --time 0.5 -o docs/images/v16_overlays_demo.png
-node bin/bedrock-bb.js render-sheet examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
-  --views iso,front,right,back --cell 280x280 --cols 4 -o docs/images/aegis_turnaround.png
-node bin/bedrock-bb.js render-sheet examples/aegis_dragonling.geo.json --texture examples/aegis_dragonling.png \
-  --anim examples/aegis_dragonling.animation.json --anim-name animation.aegis_dragonling.hover \
-  --frames 6 --cols 3 --cell 240x240 -o docs/images/aegis_hover_strip.png
+# Render hero shot, 4-view turnaround, and 6-frame animation strip (crisp pixel-art nearest filtering)
+node bin/bedrock-bb.js render examples/celestial_stag.bbmodel \
+  --mode lit --texture-filter nearest --ssaa 2 --size 640x640 --yaw 216 --pitch 18 \
+  --anim-name animation.celestial_stag.astral_cast --time 0.65 -o docs/images/celestial_stag_hero.png
+node bin/bedrock-bb.js render-sheet examples/celestial_stag.bbmodel \
+  --mode lit --texture-filter nearest --views iso,front,right,back --cell 260x260 --cols 4 \
+  -o docs/images/celestial_stag_turnaround.png
+node bin/bedrock-bb.js render-sheet examples/celestial_stag.bbmodel \
+  --mode lit --texture-filter nearest --anim-name animation.celestial_stag.astral_cast \
+  --frames 6 --cols 3 --cell 240x240 --yaw 222 --pitch 20 -o docs/images/celestial_stag_cast_strip.png
 
 # Export glTF 2.0 with embedded nearest-neighbor pixel-art PNG texture (or OBJ + MTL)
-node bin/bedrock-bb.js convert examples/aegis_dragonling.geo.json --to gltf --texture examples/aegis_dragonling.png -o aegis.gltf
-node bin/bedrock-bb.js convert examples/aegis_dragonling.geo.json --to obj --texture examples/aegis_dragonling.png -o aegis.obj
+node bin/bedrock-bb.js convert examples/celestial_stag.geo.json --to gltf --texture examples/celestial_stag.png -o celestial_stag.gltf
+node bin/bedrock-bb.js convert examples/celestial_stag.geo.json --to obj --texture examples/celestial_stag.png -o celestial_stag.obj
 ```
 
-Included showcases:
-- **`examples/aegis_dragonling.{geo.json,animation.json,png}`** (15 bones, 69 cubes, 4 locators, 128×64 Box UV atlas with 100% coverage, hovering animation). Passes `validate` with `0` errors (`valid: true`); its `58` fractional `box_uv` warnings are intentional to preserve the sculpted non-integer silhouette and painted atlas (Bedrock floors Box UV dimensions at runtime).
-- **`examples/guardian_bot.{geo,animation}.json`** (classic biped reference geometry + walk/idle animations; validates with `0` errors and `0` warnings).
+Included showcases (all 4 new models validate with `0` errors and `0` warnings):
+- **Simple (no plugins):** `examples/lantern_fox.{bbmodel,geo.json,animation.json,png}` (12 bones, 29 cubes, 2 locators, 64×64 atlas) and `examples/coral_sprite.{bbmodel,geo.json,animation.json,png}` (7 bones, 18 cubes, 1 locator, 64×32 atlas).
+- **Advanced (opt-in plugins):** `examples/obsidian_sentinel.{bbmodel,geo.json,animation.json,png}` (9 bones, 48 cubes, 2 locators, 128×128 atlas).
+- **Superior (everything):** `examples/celestial_stag.{bbmodel,geo.json,animation.json,png,mcaddon}` (14 bones, 85 cubes, 3 locators, 128×128 atlas; runtime-only `.mcaddon` `23,945 B` with `0` errors and `placeholder_assets: []`).
+- **Reference fixture:** `examples/guardian_bot.{geo,animation}.json` (classic biped reference geometry + walk/idle animations; validates with `0` errors and `0` warnings).
 
 ## Quickstart (CLI)
 
@@ -242,7 +266,7 @@ npm run bench        # compares Node.js vs compiled bedrock-core side-by-side
 
 Once built, `bedrock-bb engine` detects it automatically (or override via `BEDROCK_RUST_BIN`).
 
-### Node.js Baseline Benchmark (`examples/aegis_dragonling.geo.json`, 15 bones, 69 cubes)
+### Node.js Baseline Benchmark (`tests/fixtures/aegis_dragonling.geo.json`, 15 bones, 69 cubes)
 
 Measured with `npm run bench` on **Node.js v22.22.3** in this sandbox (where `rustc`/`cargo` are not installed, so Rust timings await a local build):
 

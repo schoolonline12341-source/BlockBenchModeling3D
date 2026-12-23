@@ -19,8 +19,8 @@ const LEGACY_DRAGON_TEXTURED = '7ca5278c33a3411fc92841fc6d1cee0bc367ed4d685d2364
 
 test('Part 2A: legacy software renders reproduce exact pre-upgrade SHA-256 hashes', () => {
   const bot = parseAnyBedrockJSON(JSON.parse(readFileSync('examples/guardian_bot.geo.json', 'utf8')));
-  const dragon = parseAnyBedrockJSON(JSON.parse(readFileSync('examples/aegis_dragonling.geo.json', 'utf8')));
-  const dragonTex = decodePNG(readFileSync('examples/aegis_dragonling.png'));
+  const dragon = parseAnyBedrockJSON(JSON.parse(readFileSync('tests/fixtures/aegis_dragonling.geo.json', 'utf8')));
+  const dragonTex = decodePNG(readFileSync('tests/fixtures/aegis_dragonling.png'));
 
   const rBotTex = renderProjectPNG(bot, { width: 512, height: 512, view: 'iso', mode: 'textured', texture_filter: 'nearest', perspective_correct: true, ssaa: 1 });
   assert.equal(sha256(rBotTex.png), LEGACY_GUARDIAN_TEXTURED);
@@ -39,8 +39,8 @@ test('Part 2A: legacy software renders reproduce exact pre-upgrade SHA-256 hashe
 });
 
 test('Part 2A: bilinear vs nearest, perspective_correct vs affine, SSAA 2x/4x, lit mode + src-over alpha blending', () => {
-  const dragon = parseAnyBedrockJSON(JSON.parse(readFileSync('examples/aegis_dragonling.geo.json', 'utf8')));
-  const dragonTex = decodePNG(readFileSync('examples/aegis_dragonling.png'));
+  const dragon = parseAnyBedrockJSON(JSON.parse(readFileSync('tests/fixtures/aegis_dragonling.geo.json', 'utf8')));
+  const dragonTex = decodePNG(readFileSync('tests/fixtures/aegis_dragonling.png'));
 
   // Bilinear default in textured/lit differs from nearest
   const near = renderProjectPNG(dragon, { width: 256, height: 256, mode: 'textured', texture: dragonTex, texture_filter: 'nearest' });
