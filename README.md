@@ -1,6 +1,6 @@
 # bedrock-bb
 
-
+(docs/images/celestial_stag_hero.png)
 
 A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** built for CLI pipelines, CI, and AI coding agents — exposing Bedrock geometry/animation codecs, UV packing, pixel-art painting, validation, Behavior Pack skeletons, a software 3D PNG rasterizer, a secured HTTP API, and a **23-tool MCP server**.
 
