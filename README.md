@@ -1,6 +1,9 @@
 # bedrock-bb
 
 ![an celestial deer example](docs/images/celestial_stag_hero.png)
+![an coral (fish) exemple](docs/images/coral_sprite_hero.png)
+![an fox example](docs/images/lantern_fox_hero.png)
+![an obsidian sentinel exemple](docs/images/obsidian_sentinel_hero.png)
 
 A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** built for CLI pipelines, CI, and AI coding agents — exposing Bedrock geometry/animation codecs, UV packing, pixel-art painting, validation, Behavior Pack skeletons, a software 3D PNG rasterizer, a secured HTTP API, and a **23-tool MCP server**.
 
