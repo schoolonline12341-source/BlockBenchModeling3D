@@ -1,5 +1,7 @@
 # bedrock-bb
 
+
+
 A clean-room, zero-dependency **headless Minecraft Bedrock modeling engine** built for CLI pipelines, CI, and AI coding agents — exposing Bedrock geometry/animation codecs, UV packing, pixel-art painting, validation, Behavior Pack skeletons, a software 3D PNG rasterizer, a secured HTTP API, and a **23-tool MCP server**.
 
 > **Positioning — what this is (and is not):** `bedrock-bb` is **not** an interactive Blockbench GUI replacement (there is no viewport editor with draggable bones, transform gizmos, or brush painting). The built-in web page at `/` is a **lightweight preview inspector** backed by the headless engine. If you want to script Bedrock assets from CI or let coding agents build, validate, rig, paint, and visually verify mobs headlessly, this is built for that.
